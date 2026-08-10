@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <title>Ace's Game</title>
+    <link rel="stylesheet" href="/css/style.css?v=6" />
+
+</head>
+
+<body>
+
+    <div class="game-container">
+        <header>
+            <div class="score">
+                <h1 style="margin:0; font-size:1.5rem; color:var(--accent);">Ace's</h1>
+            </div>
+            <div class="message">Game Started! Draw a card to begin.</div>
+            <div class="turn-indicator">
+                Turn: <span style="color:var(--accent); font-weight:bold;">Player 1</span>
+            </div>
+            
+            
+
+            <!-- Skip Button (Only visible if Human Turn AND Has Drawn) -->
+            <!-- Pass/End Turn Button -->
+            
+
+            <!-- Game Speed Slider -->
+            <div
+                style="display:flex; align-items:center; gap:8px; margin-left:auto; background:rgba(0,0,0,0.3); padding:6px 12px; border-radius:8px;">
+                <label for="gameSpeedSlider" style="font-size:0.75rem; color:#94a3b8; white-space:nowrap;">⏱️
+                    Speed:</label>
+                <input id="gameSpeedSlider" type="range" min="0" max="5" step="0.25" value="1"
+                    style="width:80px; cursor:pointer; accent-color:#22c55e;" oninput="updateGameSpeed(this.value)">
+                <span id="gameSpeedValue"
+                    style="font-size:0.75rem; color:#fff; font-weight:bold; min-width:40px;">1.0s</span>
+            </div>
+
+            
+            <form id="restartForm" action="/game/restart" method="post" style="margin-left:8px;" target="_top">
+                <button type="button" class="danger-btn" onclick="showRestartModal()">Restart</button>
+            </form>
+        </header>
+
+        <script>
+            // === PAGE TRANSITION (anti-flicker) ===
+        // Fade in immediately on load
+        document.body.classList.add('page-loaded');
+
+        // Intercept back/forward cache restores
+        window.addEventListener('pageshow', function(e) {
+            document.body.classList.remove('page-fading');
+            document.body.classList.add('page-loaded');
+        });
+
+        // Fade out helper — delays navigation until after CSS transition
+        function fadeAndNavigate(callback, delay) {
+            document.body.classList.add('page-fading');
+            setTimeout(callback, delay !== undefined ? delay : 120);
+        }
+
+        // Game Speed persistence
+            function updateGameSpeed(val) {
+                localStorage.setItem('gameSpeed', val);
+                var label = parseFloat(val) === 0 ? 'Fast' : parseFloat(val).toFixed(2).replace(/\.?0+$/, '') + 's';
+                document.getElementById('gameSpeedValue').textContent = label;
+            }
+            (function () {
+                var saved = localStorage.getItem('gameSpeed');
+                // Clamp any old value above 5 down to 1
+                if (saved !== null && parseFloat(saved) > 5) saved = '1';
+                var val = saved !== null ? saved : '1';
+                var slider = document.getElementById('gameSpeedSlider');
+                slider.value = val;
+                var label = parseFloat(val) === 0 ? 'Fast' : parseFloat(val).toFixed(2).replace(/\.?0+$/, '') + 's';
+                document.getElementById('gameSpeedValue').textContent = label;
+            })();
+            function getGameSpeedMs() {
+                var val = localStorage.getItem('gameSpeed');
+                var ms = Math.round((val !== null ? parseFloat(val) : 1.0) * 1000);
+                return Math.min(ms, 5000); // cap at 5 seconds
+            }
+        </script>
+
+        <!-- Restart Confirmation Modal -->
+        <div id="restartModal" class="modal-overlay" style="display:none;">
+            <div class="modal-content">
+                <h2 style="margin-top:0; color:#ef4444;">⚠️ Restart Game?</h2>
+                <p>This will end the current game and start a new one.</p>
+                <div style="display:flex; gap:1rem; justify-content:center; margin-top:1.5rem;">
+                    <button onclick="hideRestartModal()" style="background:#6b7280;">Cancel</button>
+                    <button onclick="document.getElementById('restartForm').submit();" class="danger-btn">Yes,
+                        Restart</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tooltip for Brain Nodes -->
+        <div id="brainTooltip"
+            style="position:fixed; background:rgba(15,23,42,0.95); color:#e2e8f0; padding:12px; border-radius:8px; border:1px solid #3b82f6; font-size:0.85rem; max-width:280px; display:none; pointer-events:none; box-shadow:0 10px 25px rgba(0,0,0,0.5); z-index:9999;">
+        </div>
+
+        <!-- CPU Action Banner -->
+        
+
+        <div class="board">
+            <div id="poker-table">
+                <!-- Center Deck -->
+                <div class="center-deck" style="position:relative;">
+                    <!-- Card Under Deck (determines which 7s are active) -->
+                    <div class="bottom-card"
+                        title="Card Under Deck - Determines 7 Validity"
+                        style="position:absolute; top:0px; left:50px; z-index:0; opacity:0.9; transform: rotate(90deg);">
+                        <img src="/images/cards/king_of_diamonds.png" class="card-img"
+                            style="width:80px; height:112px; border-radius:6px; box-shadow:0 2px 5px rgba(0,0,0,0.3);" />
+                    </div>
+
+                    <div id="deckPile"
+                        class="card-slot deck deck-3d"
+                        onclick="animateDrawCard()"
+                        style="cursor: pointer; z-index:10; position:relative;">
+                        <img src="/images/cards/back.png" class="card-img" />
+                    </div>
+                    <div style="position:absolute; right:-90px; top:50%; transform:translateY(-50%); 
+                               color:white; font-weight:bold; text-align:center; z-index:100;
+                               background:rgba(0,0,0,0.6); padding:5px 10px; border-radius:8px; pointer-events:none;">
+                        <div style="font-size:1.8rem;">52</div>
+                        <div style="font-size:0.8rem; text-transform:uppercase; letter-spacing:1px;">Cards</div>
+                    </div>
+                    <form id="drawForm" action="/game/draw" method="post">
+                        <input type="hidden" name="playerId" value="p1" />
+                    </form>
+                </div>
+
+                <!-- Seats - Dynamically positioned around the table -->
+                <!-- Calculate angle for each player: human is at bottom (270deg), others distributed evenly -->
+                <div class="seat active-turn"
+                    style="--seat-angle: 90.0deg;">
+
+                    <!-- Player Info (Name Only) -->
+                    <div class="player-info">
+                        <span>Player 1</span>
+                        <span style="color:var(--accent);">●</span>
+                    </div>
+
+                    <!-- Stack & Discard (On Table) -->
+                    <div class="stack-area">
+                        <!-- Discard Pile (Droppable) -->
+                        <div class="card-slot pile deck-3d" style="transform:scale(0.8);"
+                            title="Discard or Drop to Discard" ondragover="allowDrop(event)"
+                            ondrop="dropDiscard(event)">
+                            
+                                
+                                <div style="opacity:0.3; color:white; border:1px dashed #aaa; border-radius:8px;"></div>
+                            
+                        </div>
+
+                        <!-- Stack (Droppable) - Cascading Display -->
+                        <div class="card-slot stack cascading-stack" style="transform:scale(0.8);"
+                            title="Stack or Drop to Play" ondragover="allowDrop(event)" ondrop="dropPlay(event)">
+                            <!-- Show up to last 5 cards with offset -->
+                            
+                                <div class="card-container stacked-card"
+                                    style="--stack-offset:0">
+                                    <img src="/images/cards/7_of_diamonds.png" class="card-img" draggable="false" />
+                                </div>
+                            
+                            
+                        </div>
+                    </div>
+
+                    <!-- CPU Hands (Fanned Visual with Card Backs) -->
+                    
+                </div>
+                <div class="seat"
+                    style="--seat-angle: 270.0deg;">
+
+                    <!-- Player Info (Name Only) -->
+                    <div class="player-info">
+                        <span>Alice</span>
+                        
+                    </div>
+
+                    <!-- Stack & Discard (On Table) -->
+                    <div class="stack-area">
+                        <!-- Discard Pile (Droppable) -->
+                        <div class="card-slot pile deck-3d" style="transform:scale(0.8);"
+                            title="Discard or Drop to Discard" ondragover="allowDrop(event)"
+                            ondrop="dropDiscard(event)">
+                            
+                                
+                                <div style="opacity:0.3; color:white; border:1px dashed #aaa; border-radius:8px;"></div>
+                            
+                        </div>
+
+                        <!-- Stack (Droppable) - Cascading Display -->
+                        <div class="card-slot stack cascading-stack" style="transform:scale(0.8);"
+                            title="Stack or Drop to Play" ondragover="allowDrop(event)" ondrop="dropPlay(event)">
+                            <!-- Show up to last 5 cards with offset -->
+                            
+                                <div class="card-container stacked-card"
+                                    style="--stack-offset:0">
+                                    <img src="/images/cards/9_of_hearts.png" class="card-img" draggable="false" />
+                                </div>
+                            
+                            
+                        </div>
+                    </div>
+
+                    <!-- CPU Hands (Fanned Visual with Card Backs) -->
+                    
+                        <div class="cpu-hand" style="--hand-size:0">
+                            <!-- Fan the cards with rotation -->
+                            
+                        </div>
+                    
+                </div>
+            </div> <!-- End Table -->
+
+            <!-- HUMAN HAND (Fanned, Foreground, Draggable) -->
+            <!-- Give Card Prompt (7) -->
+            
+
+            <!-- Human Hand Container -->
+            <div class="human-hand-container" id="humanHandContainer">
+                
+            </div>
+        </div>
+
+        <!-- Skip Turn Button (show when it's human's turn and they've drawn) -->
+        
+
+    </div>
+
+    <!-- Effect Modal (only show for human player's turn) -->
+    <!-- When sevenPassCard is true, modal should not block the hand -->
+    
+
+    <!-- Hidden Actions Forms -->
+    <form id="effectForm" action="/game/effect" method="post" style="display:none;">
+        <input type="hidden" name="playerId" value="p1" />
+        <input type="hidden" id="effectActionData" name="actionData" />
+    </form>
+
+    <form id="playForm" action="/game/play" method="post" style="display:none;">
+        <input type="hidden" name="playerId" value="p1" />
+        <input type="hidden" id="playCardIndex" name="cardIndex" />
+    </form>
+
+    <form id="discardForm" action="/game/discard" method="post" style="display:none;">
+        <input type="hidden" name="playerId" value="p1" />
+        <input type="hidden" id="discardCardIndex" name="cardIndex" />
+    </form>
+    </div>
+    </div>
+
+    <!-- Data for JavaScript -->
+    <div id="gameData" data-cpu-turn-pending="false"
+        data-is-human-turn="true" data-is-game-over="false"
+        data-is-training-view="false" data-is-modal-active="false" data-current-player-name="Player 1"
+        style="display:none;"></div>
+
+    <!-- Victory Celebration Overlay -->
+    <div id="victoryOverlay" class="victory-overlay" style="display:none;">
+        <div id="confettiContainer" class="confetti-container"></div>
+        <div class="victory-content">
+            <div class="victory-title">🎉 WINNER! 🎉</div>
+            <div id="victoryWinnerName" class="victory-winner"></div>
+            <img id="victoryAceCard" class="victory-ace" src="" alt="Winning Ace" />
+            <!-- Shown in normal play -->
+            <div class="victory-buttons" id="victoryButtons">
+                <form action="/game/auto-restart" method="post" style="margin:0;">
+                    <button type="submit" class="victory-btn primary">🔄 Play Again</button>
+                </form>
+                <form action="/game/restart" method="post" style="margin:0;" target="_top">
+                    <button type="submit" class="victory-btn secondary">🏠 Main Menu</button>
+                </form>
+            </div>
+            <!-- Shown in training view instead of buttons -->
+            <div id="trainingNextGame" style="display:none; margin-top:1.5rem; color:#10b981; font-size:1rem; font-weight:bold;"></div>
+        </div>
+    </div>
+
+
+
+    <script>
+        // Restart Modal Functions
+        function showRestartModal() {
+            document.getElementById('restartModal').style.display = 'flex';
+        }
+
+        function hideRestartModal() {
+            document.getElementById('restartModal').style.display = 'none';
+        }
+
+        function selectEffect(data) {
+            document.getElementById('effectActionData').value = data;
+            document.getElementById('effectForm').submit();
+        }
+
+        // --- Drag and Drop Logic ---
+
+        function allowDrop(ev) {
+            ev.preventDefault(); // Default is to not allow drop
+        }
+
+        function drag(ev) {
+            // Find the closest card-container in case the image was the target (though img is now draggable=false)
+            var target = ev.target.closest('.card-container') || ev.target;
+            var index = target.getAttribute("data-index");
+
+            // Put the card index into the data transfer
+            ev.dataTransfer.setData("text/plain", index);
+            target.style.opacity = '0.5'; // Visual feedback
+        }
+
+        function dropPlay(ev) {
+            ev.preventDefault();
+            var cardIndex = ev.dataTransfer.getData("text/plain");
+            // Only submit if valid index (integer string)
+            if (cardIndex && !isNaN(cardIndex) && !cardIndex.includes('http')) {
+                document.getElementById('playCardIndex').value = cardIndex;
+                document.getElementById('playForm').submit();
+            } else {
+                console.warn("Ignored invalid drop data:", cardIndex);
+            }
+        }
+
+        function dropDiscard(ev) {
+            ev.preventDefault();
+            var cardIndex = ev.dataTransfer.getData("text/plain");
+            if (cardIndex && !isNaN(cardIndex) && !cardIndex.includes('http')) {
+                document.getElementById('discardCardIndex').value = cardIndex;
+                document.getElementById('discardForm').submit();
+            } else {
+                console.warn("Ignored invalid drop data:", cardIndex);
+            }
+        }
+
+        // Reset opacity if drag ends without drop (HTML5 event)
+        document.addEventListener("dragend", function (event) {
+            var target = event.target.closest('.card-container') || event.target;
+            if (target) target.style.opacity = "1";
+        });
+
+        // === DRAW ANIMATION ===
+        function animateDrawCard() {
+            var deck = document.getElementById('deckPile');
+            var drawForm = document.getElementById('drawForm');
+
+            // Get playerId from the hidden form
+            var playerIdInput = drawForm ? drawForm.querySelector('input[name="playerId"]') : null;
+            var playerId = playerIdInput ? playerIdInput.value : null;
+
+            // Fallback: submit the form directly if we can't animate
+            if (!deck || !playerId) {
+                fadeAndNavigate(function() {
+                    if (drawForm) drawForm.submit();
+                    else location.reload();
+                });
+                return;
+            }
+
+            var deckRect = deck.getBoundingClientRect();
+
+            // Target position: center-bottom of screen where hand would be
+            var targetX = window.innerWidth / 2 - 40;
+            var targetY = window.innerHeight - 200;
+
+            // AJAX draw to get the card info first
+            fetch('/game/draw-ajax', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: 'playerId=' + encodeURIComponent(playerId)
+            })
+                .then(function (response) { return response.json(); })
+                .then(function (data) {
+                    if (!data.success) {
+                        fadeAndNavigate(function() { location.reload(); });
+                        return;
+                    }
+
+                    // Create flying card with two sides
+                    var flyingCard = document.createElement('div');
+                    flyingCard.style.cssText = 'position:fixed; width:80px; height:112px; z-index:9999; pointer-events:none; perspective:1000px;';
+                    flyingCard.style.left = deckRect.left + 'px';
+                    flyingCard.style.top = deckRect.top + 'px';
+
+                    var inner = document.createElement('div');
+                    inner.style.cssText = 'width:100%; height:100%; position:relative; transform-style:preserve-3d; transition:transform 0.6s ease-out;';
+
+                    // Back face
+                    var back = document.createElement('img');
+                    back.src = '/images/cards/back.png';
+                    back.style.cssText = 'position:absolute; width:100%; height:100%; border-radius:6px; box-shadow:0 5px 15px rgba(0,0,0,0.4); backface-visibility:hidden;';
+
+                    // Front face (actual card)
+                    var front = document.createElement('img');
+                    front.src = data.imagePath;
+                    front.style.cssText = 'position:absolute; width:100%; height:100%; border-radius:6px; box-shadow:0 5px 15px rgba(0,0,0,0.4); backface-visibility:hidden; transform:rotateY(180deg);';
+
+                    inner.appendChild(back);
+                    inner.appendChild(front);
+                    flyingCard.appendChild(inner);
+                    document.body.appendChild(flyingCard);
+
+                    // Animate: move and flip
+                    setTimeout(function () {
+                        flyingCard.style.transition = 'left 0.6s ease-out, top 0.6s ease-out';
+                        flyingCard.style.left = targetX + 'px';
+                        flyingCard.style.top = targetY + 'px';
+                        inner.style.transform = 'rotateY(180deg)';
+                    }, 50);
+
+                    // Clean up and reload
+                    setTimeout(function () {
+                        flyingCard.remove();
+                        fadeAndNavigate(function() { location.reload(); }, 120);
+                    }, 700);
+                })
+                .catch(function (err) {
+                    console.error('Draw failed:', err);
+                    fadeAndNavigate(function() {
+                        if (drawForm) drawForm.submit();
+                        else location.reload();
+                    });
+                });
+        }
+
+        // === CPU AUTO-STEP ===
+        function runAutoStepLogic() {
+            var gameData = document.getElementById('gameData');
+            if (!gameData) return;
+
+            var cpuTurnPending = gameData.dataset.cpuTurnPending === 'true';
+            var isHumanTurn = gameData.dataset.isHumanTurn === 'true';
+            var isGameOver = gameData.dataset.isGameOver === 'true';
+            var isTrainingView = gameData.dataset.isTrainingView === 'true';
+            var isModalActive = gameData.dataset.isModalActive === 'true';
+            var lastAction = gameData.dataset.lastAction || '';
+            var cpuName = gameData.dataset.currentPlayerName || '';
+
+            console.log('[GAME] State:', { cpuTurnPending, isHumanTurn, isGameOver, isTrainingView, isModalActive, lastAction });
+
+            // Show animation if there was a CPU action
+            if (lastAction && !isHumanTurn && lastAction.includes(cpuName)) {
+                animateCpuAction(lastAction);
+            }
+
+            // In training view: auto-restart after a win so the loop continues
+            if (isTrainingView && isGameOver) {
+                console.log('[GAME] Training view game over - auto-restarting in 1500ms...');
+                setTimeout(function () {
+                    console.log('[GAME] Submitting /game/auto-restart now');
+                    fadeAndNavigate(function() {
+                        var form = document.createElement('form');
+                        form.method = 'POST';
+                        form.action = '/game/auto-restart';
+                        document.body.appendChild(form);
+                        form.submit();
+                    });
+                }, 1370);
+                return;
+            }
+
+            // In training view always auto-step; in normal play only step on CPU turns
+            var shouldStep = cpuTurnPending && !isGameOver && (isTrainingView || !isHumanTurn);
+            if (shouldStep) {
+                // Auto-submit CPU step after slider-controlled delay
+                var speedMs = getGameSpeedMs();
+                // Fade out slightly before navigation so the transition is smooth
+                var fadeLeadMs = Math.max(0, speedMs - 130);
+                setTimeout(function () {
+                    fadeAndNavigate(function() {
+                        var form = document.createElement('form');
+                        form.method = 'POST';
+                        form.action = '/game/cpu-step';
+                        var input = document.createElement('input');
+                        input.type = 'hidden';
+                        input.name = 'delayMs';
+                        input.value = speedMs;
+                        form.appendChild(input);
+                        document.body.appendChild(form);
+                        form.submit();
+                    });
+                }, fadeLeadMs);
+            }
+        }
+        runAutoStepLogic();
+
+        function animateCpuAction(action) {
+            var deck = document.getElementById('deckPile');
+            var discardZone = document.querySelector('.center-discard') || document.querySelector('.discardZone');
+
+            if (!deck) return;
+
+            var deckRect = deck.getBoundingClientRect();
+
+            // Create animated card
+            var card = document.createElement('div');
+            card.style.cssText = 'position:fixed; width:60px; height:84px; z-index:9999; pointer-events:none; transition:all 0.8s ease-out;';
+            card.innerHTML = '<img src="/images/cards/back.png" style="width:100%;height:100%;border-radius:6px;box-shadow:0 8px 20px rgba(0,0,0,0.5);"/>';
+
+            if (action.includes('drew')) {
+                // Draw animation: deck -> CPU area (center)
+                card.style.left = deckRect.left + 'px';
+                card.style.top = deckRect.top + 'px';
+                document.body.appendChild(card);
+
+                setTimeout(function () {
+                    card.style.left = (window.innerWidth / 2 - 30) + 'px';
+                    card.style.top = '150px';
+                    card.style.opacity = '0';
+                    card.style.transform = 'scale(0.5)';
+                }, 50);
+
+                setTimeout(function () { card.remove(); }, 900);
+            } else if (action.includes('played') || action.includes('discarded')) {
+                // Play/Discard animation: from center down
+                card.style.left = (window.innerWidth / 2 - 30) + 'px';
+                card.style.top = '100px';
+                document.body.appendChild(card);
+
+                setTimeout(function () {
+                    card.style.left = (window.innerWidth / 2 - 30) + 'px';
+                    card.style.top = '300px';
+                    card.style.transform = 'scale(1.2)';
+                }, 50);
+
+                setTimeout(function () { card.remove(); }, 900);
+            }
+        }
+
+        // === VICTORY CELEBRATION ===
+        function createConfetti() {
+            var container = document.getElementById('confettiContainer');
+            if (!container) return;
+
+            var colors = ['#ffd700', '#ff6b6b', '#4ecdc4', '#45b7d1', '#96ceb4', '#ffeaa7', '#dfe6e9', '#fd79a8'];
+
+            for (var i = 0; i < 100; i++) {
+                (function (index) {
+                    setTimeout(function () {
+                        var confetti = document.createElement('div');
+                        confetti.className = 'confetti';
+                        confetti.style.left = Math.random() * 100 + '%';
+                        confetti.style.backgroundColor = colors[Math.floor(Math.random() * colors.length)];
+                        confetti.style.width = (Math.random() * 10 + 5) + 'px';
+                        confetti.style.height = (Math.random() * 15 + 10) + 'px';
+                        confetti.style.animationDuration = (Math.random() * 2 + 2) + 's';
+                        confetti.style.animationDelay = (Math.random() * 0.5) + 's';
+                        container.appendChild(confetti);
+
+                        // Remove after animation
+                        setTimeout(function () {
+                            confetti.remove();
+                        }, 4000);
+                    }, index * 30);
+                })(i);
+            }
+        }
+
+        function showVictory() {
+            var gameData = document.getElementById('gameData');
+            if (!gameData) return;
+
+            var winnerName = gameData.dataset.winnerName;
+            var winnerAce = gameData.dataset.winnerAce;
+
+            if (!winnerName) return;
+
+            var overlay = document.getElementById('victoryOverlay');
+            var nameEl = document.getElementById('victoryWinnerName');
+            var aceEl = document.getElementById('victoryAceCard');
+
+            if (overlay && nameEl && aceEl) {
+                nameEl.textContent = winnerName + ' placed the Ace!';
+                aceEl.src = winnerAce || '/images/cards/ace_spades.png';
+                overlay.style.display = 'flex';
+
+                // Start confetti
+                createConfetti();
+
+                // More confetti waves
+                setTimeout(createConfetti, 1500);
+                setTimeout(createConfetti, 3000);
+            }
+        }
+
+        // Check if game is over and show victory
+        function runVictoryCheck() {
+            var gameData = document.getElementById('gameData');
+            if (!gameData) return;
+            var isGameOver = gameData.dataset.isGameOver === 'true';
+            var isTrainingView = gameData.dataset.isTrainingView === 'true';
+            if (!isGameOver) return;
+
+            if (!isTrainingView) {
+                // Normal play: show full victory screen with buttons
+                setTimeout(showVictory, 500);
+            } else {
+                // Training view: show animation but auto-restart instead of buttons
+                setTimeout(function () {
+                    var gameData = document.getElementById('gameData');
+                    var winnerName = gameData.dataset.winnerName;
+                    var winnerAce = gameData.dataset.winnerAce;
+                    var overlay = document.getElementById('victoryOverlay');
+                    var nameEl = document.getElementById('victoryWinnerName');
+                    var aceEl = document.getElementById('victoryAceCard');
+                    var btns = document.getElementById('victoryButtons');
+                    var nextEl = document.getElementById('trainingNextGame');
+
+                    if (!overlay || !nameEl || !winnerName) return;
+
+                    nameEl.textContent = winnerName + ' placed the Ace!';
+                    if (aceEl) aceEl.src = winnerAce || '/images/cards/ace_spades.png';
+                    if (btns) btns.style.display = 'none';
+                    if (nextEl) nextEl.textContent = '⏳ Next game starting in 3...';
+                    overlay.style.display = 'flex';
+                    createConfetti();
+                    setTimeout(createConfetti, 1000);
+
+                    // Countdown then auto-restart
+                    var secs = 3;
+                    var countdown = setInterval(function () {
+                        secs--;
+                        if (nextEl && secs > 0) nextEl.textContent = '⏳ Next game starting in ' + secs + '...';
+                        if (secs <= 0) {
+                            clearInterval(countdown);
+                            if (nextEl) nextEl.textContent = '🚀 Starting...';
+                            var form = document.createElement('form');
+                            form.method = 'POST';
+                            form.action = '/game/auto-restart';
+                            document.body.appendChild(form);
+                            form.submit();
+                        }
+                    }, 1000);
+                }, 500);
+            }
+        }
+        runVictoryCheck();
+    </script>
+    </div>
+
+    <!-- AI Brain Visualization Overlay -->
+    <div id="aiOverlay" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; 
+        background:rgba(0,0,0,0.95); z-index:2000; flex-direction:column; align-items:center;">
+
+        <div style="width:90%; display:flex; justify-content:space-between; padding:20px; color:white; border-bottom:1px solid #333;">
+            <h2 style="margin:0; font-family:sans-serif;">🤖 AI Developer Mode <span id="aiName" style="font-size:0.8em; color:#888;">Live Neural Activation</span></h2>
+
+            <!-- Controls -->
+            <div style="display:flex; gap:20px; align-items:center; font-family:sans-serif;">
+                <div style="display:flex; flex-direction:column; color:#94a3b8; font-size:0.75rem;">
+                    <span>Weight Focus: <span id="expVal" style="color:#fff; font-weight:bold;">2.0</span></span>
+                    <input id="expSlider" type="range" min="0.5" max="10" step="0.1" value="2"
+                        style="width:100px; cursor:pointer;" oninput="updateExp(this.value)">
+                </div>
+                <div style="display:flex; gap:4px; background:#1e293b; padding:4px; border-radius:6px;">
+                    <button onclick="setStrat('ALL')" id="btn-ALL" class="strat-btn active-strat">All</button>
+                    <button onclick="setStrat(0)" id="btn-0" class="strat-btn"
+                        style="border-bottom:2px solid #ef4444;">Aggro</button>
+                    <button onclick="setStrat(1)" id="btn-1" class="strat-btn"
+                        style="border-bottom:2px solid #3b82f6;">Hoard</button>
+                    <button onclick="setStrat(2)" id="btn-2" class="strat-btn"
+                        style="border-bottom:2px solid #22c55e;">Plan</button>
+                </div>
+            </div>
+
+            <button onclick="document.getElementById('aiOverlay').style.display='none'"
+                style="padding:8px 16px; background:#ef4444; border:none; cursor:pointer; color:white; border-radius:6px; font-weight:bold;">CLOSE</button>
+        </div>
+
+        <style>
+            .strat-btn {
+                background: transparent;
+                border: none;
+                color: #64748b;
+                padding: 4px 10px;
+                cursor: pointer;
+                font-weight: bold;
+                font-size: 0.8rem;
+                border-radius: 4px;
+            }
+            .strat-btn:hover {
+                color: #f1f5f9;
+                background: #334155;
+            }
+            .active-strat {
+                background: #475569 !important;
+                color: #fff !important;
+            }
+        </style>
+
+        <div style="flex-grow:1; width:100%; position:relative; display:flex; justify-content:center; align-items:center; font-family:sans-serif;">
+            <canvas id="brainCanvas"
+                style="width:95%; height:90%; background:#0f172a; border-radius:12px; box-shadow:0 0 30px #000;"></canvas>
+
+            <div style="position:absolute; bottom:5%; left:5%; color:#94a3b8; font-weight:bold; width:10%; text-align:center;">INPUTS</div>
+            <div style="position:absolute; bottom:5%; left:25%; color:#94a3b8; font-weight:bold; width:10%; text-align:center;">PROCESSING</div>
+            <div style="position:absolute; bottom:5%; left:45%; color:#fbbf24; font-size:1.2em; font-weight:bold; width:10%; text-align:center;">STRATEGY</div>
+            <div style="position:absolute; bottom:5%; right:25%; color:#94a3b8; font-weight:bold; width:10%; text-align:center;">TACTICS</div>
+            <div style="position:absolute; bottom:5%; right:5%; color:#94a3b8; font-weight:bold; width:10%; text-align:center;">OUTPUTS</div>
+        </div>
+    </div>
+
+    <!-- Tooltip for Brain Nodes -->
+    <div id="brainTooltip"
+        style="position:fixed; background:rgba(15,23,42,0.95); color:#e2e8f0; padding:12px; border-radius:8px; border:1px solid #3b82f6; font-size:0.85rem; max-width:280px; display:none; pointer-events:none; box-shadow:0 10px 25px rgba(0,0,0,0.5); z-index:9999; font-family:sans-serif;">
+    </div>
+
+    <!-- Toggle Button & Dashboard -->
+    
+
+    
+</body>
+</html>

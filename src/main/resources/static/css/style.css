@@ -18,21 +18,6 @@ body {
     height: 100vh;
     display: flex;
     flex-direction: column;
-
-    /* Fade in on load */
-    opacity: 0;
-    transition: opacity 0.18s ease-in;
-}
-
-body.page-loaded {
-    opacity: 1;
-}
-
-/* Fade out before navigation */
-body.page-fading {
-    opacity: 0;
-    transition: opacity 0.12s ease-out;
-    pointer-events: none;
 }
 
 .game-container {

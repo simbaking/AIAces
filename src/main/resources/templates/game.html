@@ -61,20 +61,9 @@
         </header>
 
         <script>
-            // === PAGE TRANSITION (anti-flicker) ===
-        // Fade in immediately on load
-        document.body.classList.add('page-loaded');
-
-        // Intercept back/forward cache restores
-        window.addEventListener('pageshow', function(e) {
-            document.body.classList.remove('page-fading');
-            document.body.classList.add('page-loaded');
-        });
-
-        // Fade out helper — delays navigation until after CSS transition
+        // Fade out helper - transitions removed, directly calls callback
         function fadeAndNavigate(callback, delay) {
-            document.body.classList.add('page-fading');
-            setTimeout(callback, delay !== undefined ? delay : 120);
+            callback();
         }
 
         // Game Speed persistence
