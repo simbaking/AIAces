@@ -12,11 +12,27 @@ function generateUuid() {
     return 'b-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
 
+function safeGetStorage(key) {
+    try {
+        return localStorage.getItem(key);
+    } catch (e) {
+        return null;
+    }
+}
+
+function safeSetStorage(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    } catch (e) {
+        // Ignore storage errors in restricted/private browsing modes
+    }
+}
+
 function resolveBrowserId() {
-    let baseId = localStorage.getItem('aces_browser_id');
+    let baseId = safeGetStorage('aces_browser_id');
     if (!baseId) {
         baseId = generateUuid();
-        localStorage.setItem('aces_browser_id', baseId);
+        safeSetStorage('aces_browser_id', baseId);
     }
     const params = new URLSearchParams(window.location.search);
     const seatKey = (params.get('seat') || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
@@ -93,12 +109,12 @@ function escapeHtml(value) {
 }
 
 function browserParam() {
-    return `browserId=${encodeURIComponent(MY_BROWSER_ID)}`;
+    return `browserid=${encodeURIComponent(MY_BROWSER_ID)}`;
 }
 
 function gameParam(overrideId) {
     const gid = overrideId !== undefined ? overrideId : (currentGameId || spectatingGameId || '');
-    return gid ? `&gameId=${encodeURIComponent(gid)}` : '';
+    return gid ? `&gameid=${encodeURIComponent(gid)}` : '';
 }
 
 function clampGameSpeed(val) {
@@ -493,7 +509,7 @@ function submitGameOffer() {
         const targetsParam = offerHumans > 1 && offerTargetIds.length > 0
             ? offerTargetIds.join(',')
             : 'Any';
-        const url = `/api/offers/create?humanSeats=${encodeURIComponent(offerHumans)}&cpuCount=${encodeURIComponent(offerCpus)}&cpuSpeed=${encodeURIComponent(offerSpeed)}&targets=${encodeURIComponent(targetsParam)}&${browserParam()}`;
+        const url = `/api/offers/create?humanseats=${encodeURIComponent(offerHumans)}&cpucount=${encodeURIComponent(offerCpus)}&cpuspeed=${encodeURIComponent(offerSpeed)}&targets=${encodeURIComponent(targetsParam)}&${browserParam()}`;
         return fetch(url, { method: 'POST', cache: 'no-store' })
             .then(r => r.json())
             .then(res => {
@@ -540,7 +556,7 @@ function acceptOffer(offerId) {
         if (nameInput) nameInput.focus();
         return;
     }
-    fetch(`/api/offers/accept?offerId=${encodeURIComponent(offerId)}&${browserParam()}`, {
+    fetch(`/api/offers/accept?offerid=${encodeURIComponent(offerId)}&${browserParam()}`, {
         method: 'POST',
         cache: 'no-store'
     })
@@ -561,7 +577,7 @@ function acceptOffer(offerId) {
 }
 
 function startOfferNow(offerId) {
-    fetch(`/api/offers/start?offerId=${encodeURIComponent(offerId)}&${browserParam()}`, {
+    fetch(`/api/offers/start?offerid=${encodeURIComponent(offerId)}&${browserParam()}`, {
         method: 'POST',
         cache: 'no-store'
     })
@@ -580,7 +596,7 @@ function startOfferNow(offerId) {
 }
 
 function leaveOffer(offerId) {
-    fetch(`/api/offers/leave?offerId=${encodeURIComponent(offerId)}&${browserParam()}`, {
+    fetch(`/api/offers/leave?offerid=${encodeURIComponent(offerId)}&${browserParam()}`, {
         method: 'POST',
         cache: 'no-store'
     })
@@ -593,7 +609,7 @@ function leaveOffer(offerId) {
 }
 
 function cancelOffer(offerId) {
-    fetch(`/api/offers/cancel?offerId=${encodeURIComponent(offerId)}&${browserParam()}`, {
+    fetch(`/api/offers/cancel?offerid=${encodeURIComponent(offerId)}&${browserParam()}`, {
         method: 'POST',
         cache: 'no-store'
     })
@@ -784,7 +800,7 @@ function joinLobby(customName) {
         if (nameInput) nameInput.focus();
         return Promise.resolve(false);
     }
-    localStorage.setItem('aces_player_name', rawName);
+    safeSetStorage('aces_player_name', rawName);
     if (nameInput && nameInput.value !== rawName) nameInput.value = rawName;
 
     return fetch(`/api/lobby/join?name=${encodeURIComponent(rawName)}&${browserParam()}`, {
@@ -811,7 +827,7 @@ function joinLobby(customName) {
 function leaveLobby(targetId) {
     let url = `/api/lobby/leave?${browserParam()}`;
     if (targetId) {
-        url += `&targetId=${encodeURIComponent(targetId)}`;
+        url += `&targetid=${encodeURIComponent(targetId)}`;
     }
     fetch(url, { method: 'POST', cache: 'no-store' })
         .then(r => r.json())
@@ -977,7 +993,7 @@ function fetchGameState() {
     pollInFlight = true;
     const gen = stateGeneration;
     const reqGameId = spectatingGameId || '';
-    const url = `/api/state?${browserParam()}${reqGameId ? '&gameId=' + encodeURIComponent(reqGameId) : ''}&t=${Date.now()}`;
+    const url = `/api/state?${browserParam()}${reqGameId ? '&gameid=' + encodeURIComponent(reqGameId) : ''}&t=${Date.now()}`;
 
     return fetch(url, { cache: 'no-store' })
         .then(response => response.json())
@@ -1057,7 +1073,7 @@ function playAgain(keepLevels = false) {
     hasFiredConfetti = false;
     hasClosedGameOverModal = false;
 
-    fetch(`/api/rematch?keepLevels=${keepLevels ? 'true' : 'false'}&${browserParam()}${gameParam()}`, {
+    fetch(`/api/rematch?keeplevels=${keepLevels ? 'true' : 'false'}&${browserParam()}${gameParam()}`, {
         method: 'POST',
         cache: 'no-store'
     })
@@ -1605,7 +1621,7 @@ document.addEventListener('visibilitychange', () => {
 
 // Pre-populate saved name and start polling
 (function init() {
-    const savedName = localStorage.getItem('aces_player_name');
+    const savedName = safeGetStorage('aces_player_name');
     const nameInput = document.getElementById('playerNameInput');
     if (savedName && nameInput && !nameInput.value) {
         nameInput.value = savedName;
