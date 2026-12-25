@@ -114,6 +114,7 @@
 (defvar *cpu-timer-thread* nil)
 (defvar *cpu-timer-generation* 0)
 (defvar *game-lock* (bt:make-lock "aces-game-lock"))
+(setf *random-state* (make-random-state t))
 
 (defconstant +max-lobby-players+ 32)
 (defconstant +max-human-seats+ 6)
@@ -596,7 +597,6 @@
   (pop (game-deck state)))
 
 (defun init-game (humans-or-name cpu-count &key (game-id "game_1") (game-speed 1.0d0) cpu-levels start-note)
-  (setf *random-state* (make-random-state t))
   (let* ((state (make-instance 'game-state
                                :id game-id
                                :speed (or (parse-speed-seconds game-speed) 1.0d0)
@@ -646,7 +646,7 @@
          (all-players (append human-players cpu-players)))
     (setf (game-phase state) "PLAYING")
     (when (> (length human-players) 1)
-      (setf all-players (alexandria:shuffle all-players)))
+      (setf all-players (alexandria:shuffle (copy-list all-players))))
     (setf (game-players state) all-players)
 
     ;; Setup deck
@@ -671,7 +671,15 @@
                 (push c (player-stack p))
                 (return))))))
 
-    (let ((first-p (first (game-players state))))
+    (let* ((human-indices (loop for p in (game-players state)
+                                for idx from 0
+                                when (player-is-pc p)
+                                collect idx))
+           (start-idx (if human-indices
+                          (nth (random (length human-indices)) human-indices)
+                          0))
+           (first-p (nth start-idx (game-players state))))
+      (setf (game-current-player-idx state) start-idx)
       (setf (game-message state)
             (format nil "~A~A's turn — draw a card!"
                     (or start-note "")
