@@ -1,131 +1,240 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>Ace's Game (Pure JS)</title>
-    <link rel="stylesheet" href="/css/style.css" />
-    <style>
-        /* Add some basic styles for the dynamic JS layout to override or supplement existing CSS */
-        .hand-card {
-            cursor: pointer;
-            transition: transform 0.2s;
-        }
-        .hand-card:hover {
-            transform: translateY(-10px);
-        }
-        .history-btn {
-            background: transparent;
-            border: 1px solid #9ca3af;
-            color: white;
-            padding: 0.2rem 0.6rem;
-            border-radius: 4px;
-            cursor: pointer;
-            transition: all 0.1s ease-in-out;
-        }
-        .history-btn:hover {
-            background: rgba(255,255,255,0.1);
-        }
-        .history-btn:active {
-            transform: scale(0.85);
-            background: rgba(255,255,255,0.3);
-        }
-    </style>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ace's</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%23ffe082'/%3E%3Cstop offset='55%25' stop-color='%23fbbf24'/%3E%3Cstop offset='100%25' stop-color='%23f97316'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='%23081426' stroke='url(%23g)' stroke-width='3'/%3E%3Cpath d='M32 13 C32 13 49 27 49 38 C49 45 43 49 38 48 C35 47 33 45 33 42 L33 48 C33 50 35 52 38 53 L26 53 C29 52 31 50 31 48 L31 42 C31 45 29 47 26 48 C21 49 15 45 15 38 C15 27 32 13 32 13 Z' fill='url(%23g)'/%3E%3C/svg%3E" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/css/style.css?v=21" />
     <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js"></script>
 </head>
 <body>
     <div class="game-container">
-        <header>
-            <div class="score" style="display: flex; align-items: center; gap: 1rem;">
-                <h1 style="margin:0; font-size:1.5rem; color:var(--accent);">Ace's</h1>
-                <button onclick="quitGame()" style="background: transparent; border: 1px solid var(--accent); color: var(--accent); padding: 0.3rem 0.8rem; border-radius: 4px; cursor: pointer; transition: all 0.2s;" onmouseover="this.style.background='var(--accent)'; this.style.color='white';" onmouseout="this.style.background='transparent'; this.style.color='var(--accent)';">Quit to Home</button>
+        <header class="hud-header">
+            <div class="hud-brand-group">
+                <div class="brand-mark">
+                    <div class="brand-crest" aria-hidden="true">
+                        <svg viewBox="0 0 32 32" width="18" height="18">
+                            <defs>
+                                <linearGradient id="crestGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                                    <stop offset="0%" stop-color="#ffe082" />
+                                    <stop offset="50%" stop-color="#fbbf24" />
+                                    <stop offset="100%" stop-color="#f97316" />
+                                </linearGradient>
+                            </defs>
+                            <path d="M16 3 C16 3 27 12.5 27 19.5 C27 23.8 23.5 26 20 25.3 C18 24.9 17 23.5 16.7 22 L16.7 25.5 C16.7 27 18 28.2 20 29 L12 29 C14 28.2 15.3 27 15.3 25.5 L15.3 22 C15 23.5 14 24.9 12 25.3 C8.5 26 5 23.8 5 19.5 C5 12.5 16 3 16 3 Z" fill="url(#crestGrad)" />
+                        </svg>
+                    </div>
+                    <h1 class="brand-title">ACE'S</h1>
+                </div>
+                <button class="hud-btn" type="button" onclick="quitGame()" title="Return to Home Lobby">Home</button>
+                <button class="hud-btn" type="button" onclick="openRulesModal()" title="View Rules &amp; Card Abilities">? Rules</button>
             </div>
-            <div class="message" id="gameMessage">Connecting to Lisp server...</div>
-            <div class="turn-indicator" style="display:flex; align-items:center; gap: 1rem;">
-                <div>Turn: <span id="turnIndicator" style="color:var(--accent); font-weight:bold;">...</span></div>
-                <button id="skipButton" onclick="skipTurn()" style="background: var(--accent); border: none; color: white; padding: 0.3rem 0.8rem; border-radius: 4px; cursor: pointer; transition: all 0.2s; font-weight:bold; display:none;" onmouseover="this.style.filter='brightness(1.1)';" onmouseout="this.style.filter='brightness(1)';">Skip Turn</button>
+
+            <div class="hud-status-pill">
+                <span class="status-pulse-dot" aria-hidden="true"></span>
+                <div class="message" id="gameMessage">Connecting to server...</div>
             </div>
-            <div class="time-travel-controls" id="timeTravelControls" style="display:none; align-items:center; gap: 0.5rem; background: rgba(0,0,0,0.3); padding: 0.3rem 0.8rem; border-radius: 8px;">
-                <button id="prevMoveBtn" class="history-btn" onclick="prevMove()">&larr;</button>
-                <span id="moveIndicator" style="color: #9ca3af; font-size: 0.9rem; min-width: 60px; text-align: center;">Live</span>
-                <button id="nextMoveBtn" class="history-btn" onclick="nextMove()">&rarr;</button>
-                <button id="liveMoveBtn" class="history-btn" onclick="goLive()" style="display:none; background: var(--accent); border: none; font-weight: bold;">Go Live</button>
+
+            <div class="hud-controls-group">
+                <div class="hud-capsule turn-capsule">
+                    <span class="hud-label">Turn</span>
+                    <span id="turnIndicator" class="turn-player-name">...</span>
+                    <div id="turnDirBadge" class="turn-dir-badge cw" title="Turn Direction: Clockwise">
+                        <span id="turnDirIcon">↻</span>
+                        <span id="turnDirText">CW</span>
+                    </div>
+                </div>
+
+                <div class="hud-capsule time-travel-controls" id="timeTravelControls" style="display:none;">
+                    <button id="prevMoveBtn" class="history-btn" type="button" onclick="prevMove()" title="Previous Move">&larr;</button>
+                    <span id="moveIndicator" class="move-indicator">Live</span>
+                    <button id="nextMoveBtn" class="history-btn" type="button" onclick="nextMove()" title="Next Move">&rarr;</button>
+                    <button id="liveMoveBtn" class="history-btn live-btn" type="button" onclick="goLive()" style="display:none;">Live</button>
+                </div>
+
+                <div class="hud-capsule speed-capsule">
+                    <label for="gameSpeedSlider" class="hud-label">Speed</label>
+                    <input id="gameSpeedSlider" type="range" min="0.1" max="10" step="0.1" value="1.0" oninput="updateGameSpeed(this.value)" onchange="updateGameSpeed(this.value)" />
+                    <span id="gameSpeedValue" class="speed-value">1.0s</span>
+                </div>
             </div>
         </header>
 
         <div class="cpu-action-banner" id="cpuActionBanner" style="display:none;"></div>
 
-        <div class="board">
+        <main class="board">
             <div id="poker-table">
-                <!-- Center Deck -->
-                <div class="center-deck" style="position:relative;">
-                    <div id="deckPile" class="card-slot deck deck-3d" style="cursor: pointer; z-index:10; position:relative;" onclick="drawCard()">
-                        <img src="/images/cards/back.png" class="card-img" />
+                <!-- Turn Direction Ring on Table -->
+                <div id="tableTurnRing" class="table-turn-ring cw">
+                    <svg viewBox="0 0 240 240" class="turn-ring-svg" aria-hidden="true">
+                        <defs>
+                            <marker id="turnArrowHead" markerWidth="6.5" markerHeight="6.5" refX="5" refY="3.25" orient="auto">
+                                <path d="M 0 0.5 L 6 3.25 L 0 6 z" fill="currentColor" />
+                            </marker>
+                        </defs>
+                        <circle cx="120" cy="120" r="102.4" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="1.5" stroke-dasharray="4 6" />
+                        <path class="turn-arc" d="M 28 75 A 102.4 102.4 0 0 1 212 75" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" marker-end="url(#turnArrowHead)" />
+                        <path class="turn-arc" d="M 212 165 A 102.4 102.4 0 0 1 28 165" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" marker-end="url(#turnArrowHead)" />
+                    </svg>
+                </div>
+
+                <!-- Center Deck & Indicator Card -->
+                <div class="center-deck">
+                    <div class="bottom-card-peek" id="bottomCardContainer" style="display:none;">
+                        <span class="peek-tag">7 RULE</span>
+                        <img id="bottomCardImg" src="" alt="Indicator Card" />
                     </div>
-                    <div style="position:absolute; right:-90px; top:50%; transform:translateY(-50%); color:white; font-weight:bold; text-align:center; z-index:100; background:rgba(0,0,0,0.6); padding:5px 10px; border-radius:8px; pointer-events:none;">
-                        <div style="font-size:1.8rem;" id="drawPileCount">0</div>
-                        <div style="font-size:0.8rem; text-transform:uppercase; letter-spacing:1px;">Cards</div>
+
+                    <div id="deckPile" class="card-slot deck deck-3d" onclick="drawCard()" title="Click to Draw a Card">
+                        <img src="/images/cards/card-back.svg" class="card-img" alt="Draw Deck" />
+                        <span class="deck-draw-hint">DRAW</span>
                     </div>
-                    <div style="position:absolute; left:50%; top:-45px; transform:translateX(-50%); z-index:1; display:none; pointer-events:none;" id="bottomCardContainer">
-                        <img id="bottomCardImg" src="" style="width: 70px; border-radius: 4px; box-shadow: 0 4px 10px rgba(0,0,0,0.5);" />
+
+                    <div class="deck-count-badge">
+                        <div class="deck-count-num" id="drawPileCount">0</div>
+                        <div class="deck-count-label">Cards</div>
                     </div>
                 </div>
 
-                <!-- Opponents will be rendered here -->
+                <!-- Opponents & Player Seats -->
                 <div id="opponentsContainer"></div>
             </div>
 
-            <!-- Human Hand -->
+            <!-- Bottom Hand Dock Ambient Glow & Human Hand -->
+            <div class="hand-dock-glow" aria-hidden="true"></div>
             <div class="human-hand-container" id="humanHandContainer"></div>
-        </div>
+        </main>
     </div>
 
-    <div id="effectModal" class="modal-overlay" style="display:none; z-index: 10000; background: rgba(0,0,0,0.85);">
-        <div class="modal-content" style="max-width: 600px; width: 100%; text-align: center;" id="effectModalContent">
+    <!-- Floating End Turn Action -->
+    <button id="skipButton" class="end-turn-btn" type="button" onclick="skipTurn()" style="display:none;">
+        End Turn <span class="btn-arrow">&rarr;</span>
+    </button>
+
+    <!-- Effect Resolution Modal -->
+    <div id="effectModal" class="modal-overlay" style="display:none;">
+        <div class="modal-content effect-modal-card" id="effectModalContent">
             <!-- Dynamic effect content goes here -->
         </div>
     </div>
 
-    <!-- Modals -->
-    <div id="gameOverModal" class="modal-overlay" style="display:none;">
-        <div class="modal-content" style="position:relative; padding-top: 1.5rem;">
-            <button onclick="closeGameOverModal()" style="position:absolute; top: 10px; right: 15px; background:transparent; border:none; color:#9ca3af; font-size:2rem; cursor:pointer; font-weight:bold; line-height:1; z-index: 10;" onmouseover="this.style.color='white'" onmouseout="this.style.color='#9ca3af'">&times;</button>
-            <h2 style="margin-top: 2rem; color:#ef4444; font-size:2.5rem; animation: bounce 1s infinite alternate;" id="gameOverTitle">Game Over</h2>
-            <style>
-                @keyframes bounce {
-                    from { transform: translateY(0); }
-                    to { transform: translateY(-15px); }
-                }
-            </style>
-            <div style="display:flex; gap:1rem; justify-content:center; margin-top:1.5rem;">
-                <button onclick="returnToHome()" class="danger-btn" style="padding:1rem 2rem; font-size:1.2rem;">Return to Home</button>
+    <!-- Victory / Game Over Modal -->
+    <div id="gameOverModal" class="victory-overlay" style="display:none;">
+        <div id="confettiContainer" class="confetti-container"></div>
+        <div class="modal-content victory-card">
+            <button class="modal-close-btn" type="button" onclick="closeGameOverModal()" aria-label="Close">&times;</button>
+            <div class="victory-crest" aria-hidden="true">
+                <svg viewBox="0 0 32 32" width="32" height="32">
+                    <defs>
+                        <linearGradient id="victorySpadeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                            <stop offset="0%" stop-color="#ffe082" />
+                            <stop offset="50%" stop-color="#fbbf24" />
+                            <stop offset="100%" stop-color="#f97316" />
+                        </linearGradient>
+                    </defs>
+                    <path d="M16 3 C16 3 27 12.5 27 19.5 C27 23.8 23.5 26 20 25.3 C18 24.9 17 23.5 16.7 22 L16.7 25.5 C16.7 27 18 28.2 20 29 L12 29 C14 28.2 15.3 27 15.3 25.5 L15.3 22 C15 23.5 14 24.9 12 25.3 C8.5 26 5 23.8 5 19.5 C5 12.5 16 3 16 3 Z" fill="url(#victorySpadeGrad)" />
+                </svg>
+            </div>
+            <div class="victory-eyebrow">Game Over</div>
+            <div class="victory-title">VICTORY</div>
+            <div id="victoryWinnerName" class="victory-winner"></div>
+            <img id="victoryAceCard" class="victory-ace" src="/images/cards/ace_of_spades.png" alt="Winning Ace" />
+            <div class="victory-buttons" id="victoryButtons">
+                <div class="play-again-dropdown">
+                    <button type="button" onclick="playAgain(false);" class="victory-btn primary">Play Again <span class="dropdown-caret">&#9662;</span></button>
+                    <div class="play-again-menu">
+                        <button type="button" onclick="playAgain(true);" class="play-again-option">Same CPU Levels</button>
+                    </div>
+                </div>
+                <button type="button" onclick="returnToHome()" class="victory-btn secondary">Main Menu</button>
             </div>
         </div>
     </div>
 
-    <!-- Lobby Modal -->
-    <div id="lobbyModal" class="modal-overlay" style="display:flex; background: rgba(0,0,0,0.85); z-index: 9999;">
-        <div class="modal-content" style="text-align: center; max-width: 400px; width: 100%; padding: 2.5rem; border-radius: 16px; background: linear-gradient(145deg, #1f2937, #111827); color: #fff; box-shadow: 0 20px 40px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.1);">
-            <h1 style="margin-top:0; color:var(--accent); font-size: 2.5rem; text-shadow: 0 2px 4px rgba(0,0,0,0.5); font-weight: 800; letter-spacing: -0.05em;">Ace's Game</h1>
-            <p style="color: #9ca3af; margin-bottom: 2rem; font-size: 1.1rem;">Configure your game</p>
-            
-            <div style="margin-bottom: 1.5rem; text-align: left;">
-                <label for="playerNameInput" style="display: block; margin-bottom: 0.5rem; color: #d1d5db; font-weight: 600; font-size: 0.95rem;">Player Name</label>
-                <input type="text" id="playerNameInput" placeholder="Enter your name" value="Player 1" style="width: 100%; padding: 0.85rem; border-radius: 8px; border: 1px solid #4b5563; background: #374151; color: white; font-size: 1rem; box-sizing: border-box; outline: none; transition: border-color 0.2s;" onfocus="this.style.borderColor='var(--accent)'" onblur="this.style.borderColor='#4b5563'">
+    <!-- Lobby / Start Screen Modal -->
+    <div id="lobbyModal" class="modal-overlay lobby-overlay" style="display:flex;">
+        <div class="modal-content lobby-card">
+            <div class="lobby-emblem" aria-hidden="true">
+                <svg viewBox="0 0 64 64" width="44" height="44">
+                    <defs>
+                        <linearGradient id="lobbySpadeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                            <stop offset="0%" stop-color="#ffe082" />
+                            <stop offset="48%" stop-color="#fbbf24" />
+                            <stop offset="100%" stop-color="#f97316" />
+                        </linearGradient>
+                    </defs>
+                    <path d="M32 8 C32 8 52 25 52 38 C52 46 45 50.5 38.5 49.2 C35.5 48.5 33.5 46 33 43 L33 49 C33 52 35.5 54 39 55.5 L25 55.5 C28.5 54 31 52 31 49 L31 43 C30.5 46 28.5 48.5 25.5 49.2 C19 50.5 12 46 12 38 C12 25 32 8 32 8 Z" fill="url(#lobbySpadeGrad)" />
+                    <polygon points="32,22 38,33 32,41 26,33" fill="#081426" fill-opacity="0.7" />
+                    <polygon points="32,26 35.5,33 32,37.5 28.5,33" fill="url(#lobbySpadeGrad)" />
+                </svg>
+            </div>
+            <h1 class="lobby-title">ACE'S</h1>
+            <p class="lobby-subtitle">Build your sequence to Ace. Outsmart the table.</p>
+
+            <div class="lobby-field">
+                <label for="playerNameInput" class="field-label">Player Name</label>
+                <input type="text" id="playerNameInput" class="modern-input" placeholder="Enter your name" value="Player 1" />
             </div>
 
-            <div style="margin-bottom: 2.5rem; text-align: left;">
-                <label for="cpuCountInput" style="display: block; margin-bottom: 0.5rem; color: #d1d5db; font-weight: 600; font-size: 0.95rem;">Number of Opponents</label>
-                <select id="cpuCountInput" style="width: 100%; padding: 0.85rem; border-radius: 8px; border: 1px solid #4b5563; background: #374151; color: white; font-size: 1rem; box-sizing: border-box; outline: none; appearance: none; cursor: pointer; transition: border-color 0.2s;" onfocus="this.style.borderColor='var(--accent)'" onblur="this.style.borderColor='#4b5563'">
-                    <option value="1">1 CPU</option>
-                    <option value="2" selected>2 CPUs</option>
-                    <option value="3">3 CPUs</option>
-                    <option value="4">4 CPUs</option>
-                    <option value="5">5 CPUs</option>
-                </select>
+            <div class="lobby-field">
+                <span class="field-label">Opponents</span>
+                <input type="hidden" id="cpuCountInput" value="2" />
+                <div class="cpu-selector-pills" role="radiogroup" aria-label="Number of Opponents">
+                    <button type="button" class="cpu-pill" data-count="1" onclick="selectCpuCount(1)">1</button>
+                    <button type="button" class="cpu-pill active" data-count="2" onclick="selectCpuCount(2)">2</button>
+                    <button type="button" class="cpu-pill" data-count="3" onclick="selectCpuCount(3)">3</button>
+                    <button type="button" class="cpu-pill" data-count="4" onclick="selectCpuCount(4)">4</button>
+                    <button type="button" class="cpu-pill" data-count="5" onclick="selectCpuCount(5)">5</button>
+                </div>
             </div>
 
-            <button onclick="startGame()" style="width: 100%; padding: 1.15rem; border: none; border-radius: 8px; background: var(--accent); color: white; font-size: 1.15rem; font-weight: 700; cursor: pointer; transition: all 0.2s ease; box-shadow: 0 4px 6px rgba(0,0,0,0.2);" onmousedown="this.style.transform='scale(0.97)'" onmouseup="this.style.transform='scale(1)'" onmouseover="this.style.filter='brightness(1.1)'; this.style.boxShadow='0 6px 12px rgba(0,0,0,0.3)'" onmouseout="this.style.filter='brightness(1)'; this.style.boxShadow='0 4px 6px rgba(0,0,0,0.2)'">START GAME</button>
+            <button type="button" class="start-game-btn" onclick="startGame()">START GAME</button>
+            <button type="button" class="lobby-rules-link" onclick="openRulesModal()">How to Play &amp; Card Abilities</button>
         </div>
     </div>
-    <script src="/js/app2.js?v=10"></script>
+
+    <!-- Quick Rules & Card Abilities Modal -->
+    <div id="rulesModal" class="modal-overlay rules-overlay" style="display:none;" onclick="if(event.target === this) closeRulesModal();">
+        <div class="modal-content rules-modal-card">
+            <button class="modal-close-btn" type="button" onclick="closeRulesModal()" aria-label="Close Rules">&times;</button>
+            <div class="effect-badge">Quick Reference</div>
+            <h2 class="rules-title">How to Play Ace's</h2>
+
+            <div class="rules-summary-grid">
+                <div class="rules-summary-box">
+                    <div class="rules-box-label">Objective</div>
+                    <p>Race to place an <strong>Ace</strong> on your personal stack by playing cards sequentially up or down (wrap through <strong>2</strong> or <strong>King</strong>).</p>
+                </div>
+                <div class="rules-summary-box">
+                    <div class="rules-box-label">Each Turn</div>
+                    <p><strong>1.</strong> Draw a card from the deck.<br /><strong>2.</strong> Play sequential cards to your stack, <em>or</em> discard 1 card to trigger its ability.</p>
+                </div>
+            </div>
+
+            <div class="rules-section-heading">Discard Abilities</div>
+            <div class="abilities-grid">
+                <div class="ability-item"><span class="ability-rank">3</span><div><strong>Time Loop</strong><span>Draw 3 cards.</span></div></div>
+                <div class="ability-item"><span class="ability-rank">4</span><div><strong>Double Skip</strong><span>Skip the next 2 players (1 if 2-player).</span></div></div>
+                <div class="ability-item"><span class="ability-rank">5</span><div><strong>Time Traveler</strong><span>Draw 1 card.</span></div></div>
+                <div class="ability-item"><span class="ability-rank">6 / 9</span><div><strong>Skip</strong><span>Skip the next player.</span></div></div>
+                <div class="ability-item"><span class="ability-rank">7</span><div><strong>Sabotage</strong><span>Place a hand card (no Ace/Joker) onto a rival's stack. Suit/color matches the 7-Rule indicator (2P same suit, 3P same color, 4P different suit, 5P+ any).</span></div></div>
+                <div class="ability-item"><span class="ability-rank">8</span><div><strong>Steal</strong><span>Take a random card from a rival's hand, top stack (if &gt;1), or top discard.</span></div></div>
+                <div class="ability-item"><span class="ability-rank">10</span><div><strong>Raid</strong><span>Take the top 3 cards from a rival's stack if their top 4 are in order.</span></div></div>
+                <div class="ability-item"><span class="ability-rank">J</span><div><strong>Reverse</strong><span>Reverse turn order (acts as a skip in 2-player).</span></div></div>
+                <div class="ability-item"><span class="ability-rank">Q</span><div><strong>Fortune Seer</strong><span>Peek at the top 3 deck cards; keep 1 and order the other 2 on top.</span></div></div>
+                <div class="ability-item"><span class="ability-rank wild">★</span><div><strong>Joker (Wild)</strong><span>On stack: acts as any rank 3–Q (never 2, A, K). On discard: recover 2 to stack or 1 to hand.</span></div></div>
+            </div>
+
+            <div class="rules-footer">
+                <button type="button" class="btn-accent" onclick="closeRulesModal()">Got It</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/js/app2.js?v=24"></script>
 </body>
 </html>

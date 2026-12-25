@@ -18,19 +18,23 @@ Keep taking turns until someone plays an Ace.
 ## Discard Abilities
 When you discard a card, the following special abilities happen:
 
-- **3**: Draw 3 cards.
-- **5**: Draw 1 card.
+- **3 (Time Traveler Loop)**: Draw 3 cards.
+- **5 (Time Traveler)**: Draw 1 card.
 - **4**: Skip the next two players (unless there is only one other player).
 - **6 and 9**: Skip one player.
-- **7**: (Suit matching rule depending on player count, but for simplicity, you can put any card in your hand on top of someone else's stack except a joker, to ruin their progress out of order).
+- **7**: You can put any card in your hand on top of someone else's stack except a joker (out of order to ruin their progress). 
+  - *Suit Matching Rule:* Must be the same suit as the card under the draw pile if only two people are playing. Same color when 3 people are playing. Any suit but the one under with 4 players. Any 7 if 5 or more are playing.
 - **8**: Pick a random card from someone's hand (or if >2 players, pick the top card from someone's stack if they have more than one, or take from discard).
-- **10**: Take the top 3 cards from anyone's stack (as long as there's at least 4 in order) and add them to your hand, OR just take one from the top of their discard.
+- **10**: Take the top 3 cards from any opponent's stack as long as there's at least 4 in order and add them to your hand.
 - **J (Jack)**: The order people are playing reverses (or acts as a skip if only two people are playing).
-- **Q (Queen - Fortune Seer)**: Look at the top 3 cards of the draw pile. Pick one to put in your hand and put the other two back in any order you want.
-- **Joker**: Move 2 cards from anywhere in your discard to your stack, OR move one from your discard to your hand.
+- **Q (Queen - Fortune Seer)**: Look at the top 3 cards of the draw pile. Pick one to put in your hand and put the other two back how you want.
+- **Joker**: Move 2 cards from anywhere in your discard to your stack, OR move one from your discard to your hand (when played on discard).
 
 ## Jokers
-Jokers are wild on the stack. They can work as any card except 2, Ace, or King. Once a Joker is played on the stack and its value is decided, it stays as that card.
+Jokers are wild meaning they can work as any card except 2, Ace, or King. Once a Joker is played on the stack and its value is decided, it stays as that card.
 
 ## Reshuffling
-When the draw pile finishes, shuffle the discard piles to form a new draw pile.
+When the draw pile finishes you get cards from the discard piles after shuffling them and making them the draw pile.
+
+## Scaling
+When playing with 3 or more people consider depending on game play and player play style to play with multiple decks.

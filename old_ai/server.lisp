@@ -460,7 +460,9 @@
                  (:cards . ,top3)))))
                  
       ((string= rank "JOKER")
-       (setf (game-effect-state state) `((:type . "JOKER") (:player . ,(player-id p)))))
+       (if (> (length (player-discard p)) 1)
+           (setf (game-effect-state state) `((:type . "JOKER") (:player . ,(player-id p))))
+           (advance-turn state)))
        
       (t
        (advance-turn state)))))
