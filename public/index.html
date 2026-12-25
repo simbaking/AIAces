@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/css/style.css?v=21" />
+    <link rel="stylesheet" href="/css/style.css?v=22" />
     <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js"></script>
 </head>
 <body>
@@ -218,14 +218,14 @@
             <div class="rules-section-heading">Discard Abilities</div>
             <div class="abilities-grid">
                 <div class="ability-item"><span class="ability-rank">3</span><div><strong>Time Loop</strong><span>Draw 3 cards.</span></div></div>
-                <div class="ability-item"><span class="ability-rank">4</span><div><strong>Double Skip</strong><span>Skip the next 2 players (1 if 2-player).</span></div></div>
+                <div class="ability-item"><span class="ability-rank">4</span><div><strong>Skip Back to You</strong><span>Skip all other players and take another turn immediately.</span></div></div>
                 <div class="ability-item"><span class="ability-rank">5</span><div><strong>Time Traveler</strong><span>Draw 1 card.</span></div></div>
-                <div class="ability-item"><span class="ability-rank">6 / 9</span><div><strong>Skip</strong><span>Skip the next player.</span></div></div>
+                <div class="ability-item"><span class="ability-rank">6 / 9</span><div><strong>Scaled Skip</strong><span>Skip half of the other players rounded down (min 1: 2P–4P skip 1, 5P–6P skip 2).</span></div></div>
                 <div class="ability-item"><span class="ability-rank">7</span><div><strong>Sabotage</strong><span>Place a hand card (no Ace/Joker) onto a rival's stack. Suit/color matches the 7-Rule indicator (2P same suit, 3P same color, 4P different suit, 5P+ any).</span></div></div>
                 <div class="ability-item"><span class="ability-rank">8</span><div><strong>Steal</strong><span>Take a random card from a rival's hand, top stack (if &gt;1), or top discard.</span></div></div>
                 <div class="ability-item"><span class="ability-rank">10</span><div><strong>Raid</strong><span>Take the top 3 cards from a rival's stack if their top 4 are in order.</span></div></div>
                 <div class="ability-item"><span class="ability-rank">J</span><div><strong>Reverse</strong><span>Reverse turn order (acts as a skip in 2-player).</span></div></div>
-                <div class="ability-item"><span class="ability-rank">Q</span><div><strong>Fortune Seer</strong><span>Peek at the top 3 deck cards; keep 1 and order the other 2 on top.</span></div></div>
+                <div class="ability-item"><span class="ability-rank">Q</span><div><strong>Fortune Seer</strong><span>Peek at N cards (number of players), keep half rounded down, and put the rest back on top in any order.</span></div></div>
                 <div class="ability-item"><span class="ability-rank wild">★</span><div><strong>Joker (Wild)</strong><span>On stack: acts as any rank 3–Q (never 2, A, K). On discard: recover 2 to stack or 1 to hand.</span></div></div>
             </div>
 
@@ -235,6 +235,6 @@
         </div>
     </div>
 
-    <script src="/js/app2.js?v=24"></script>
+    <script src="/js/app2.js?v=25"></script>
 </body>
 </html>

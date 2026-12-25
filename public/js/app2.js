@@ -167,6 +167,11 @@ function resetGameUI() {
     const effectModalContent = document.getElementById('effectModalContent');
     if (effectModalContent) effectModalContent.innerHTML = '';
 
+    queenSelectionState.moveCount = null;
+    queenSelectionState.step = 'pick';
+    queenSelectionState.keepIndices = [];
+    queenSelectionState.putBackIndices = [];
+
     const jokerModal = document.getElementById('jokerModal');
     if (jokerModal) jokerModal.style.display = 'none';
 
@@ -912,8 +917,148 @@ function getOpponents(state) {
     return state.players.filter(p => p.id !== MY_PLAYER_ID);
 }
 
+let queenSelectionState = {
+    moveCount: null,
+    step: 'pick', // 'pick' | 'order'
+    keepIndices: [],
+    putBackIndices: []
+};
+
+function getQueenCounts(state) {
+    const effect = state && state.effectState;
+    const cards = (effect && effect.cards) || [];
+    const totalPlayers = (state && Array.isArray(state.players) && state.players.length) || 2;
+    const keepCount = Math.min(
+        (effect && typeof effect.keepCount === 'number' && effect.keepCount > 0)
+            ? effect.keepCount
+            : Math.max(1, Math.floor(totalPlayers / 2)),
+        cards.length
+    );
+    const putBackCount = Math.max(0, cards.length - keepCount);
+    return { cards, keepCount, putBackCount };
+}
+
+function toggleQueenKeepCard(idx) {
+    const state = window.currentGameState;
+    if (!state || !state.effectState || state.effectState.type !== 'QUEEN') return;
+    const { keepCount } = getQueenCounts(state);
+    const pos = queenSelectionState.keepIndices.indexOf(idx);
+    if (pos !== -1) {
+        queenSelectionState.keepIndices.splice(pos, 1);
+    } else if (keepCount === 1) {
+        queenSelectionState.keepIndices = [idx];
+    } else if (queenSelectionState.keepIndices.length < keepCount) {
+        queenSelectionState.keepIndices.push(idx);
+    }
+    renderQueenModalContent(state);
+}
+
+function proceedQueenOrderStep() {
+    const state = window.currentGameState;
+    if (!state || !state.effectState || state.effectState.type !== 'QUEEN') return;
+    const { cards, keepCount } = getQueenCounts(state);
+    if (queenSelectionState.keepIndices.length !== keepCount) return;
+    queenSelectionState.putBackIndices = cards
+        .map((_, idx) => idx)
+        .filter(idx => !queenSelectionState.keepIndices.includes(idx));
+    queenSelectionState.step = 'order';
+    renderQueenModalContent(state);
+}
+
+function backToQueenPickStep() {
+    const state = window.currentGameState;
+    if (!state || !state.effectState || state.effectState.type !== 'QUEEN') return;
+    queenSelectionState.step = 'pick';
+    renderQueenModalContent(state);
+}
+
+function moveQueenPutBack(pos, delta) {
+    const state = window.currentGameState;
+    if (!state || !state.effectState || state.effectState.type !== 'QUEEN') return;
+    const arr = queenSelectionState.putBackIndices;
+    const newPos = pos + delta;
+    if (newPos < 0 || newPos >= arr.length) return;
+    const temp = arr[pos];
+    arr[pos] = arr[newPos];
+    arr[newPos] = temp;
+    renderQueenModalContent(state);
+}
+
+function confirmQueenSelection() {
+    const state = window.currentGameState;
+    if (!state || !state.effectState || state.effectState.type !== 'QUEEN') return;
+    const { cards, keepCount } = getQueenCounts(state);
+    if (queenSelectionState.keepIndices.length !== keepCount) return;
+    const keepIndices = queenSelectionState.keepIndices.slice();
+    const putBackIndices = (queenSelectionState.step === 'order' && queenSelectionState.putBackIndices.length === cards.length - keepCount)
+        ? queenSelectionState.putBackIndices.slice()
+        : cards.map((_, idx) => idx).filter(idx => !keepIndices.includes(idx));
+    resolveEffect({ keepIndices, putBackIndices });
+}
+
+function renderQueenModalContent(state) {
+    const content = document.getElementById('effectModalContent');
+    if (!content) return;
+    const { cards, keepCount, putBackCount } = getQueenCounts(state);
+    let html = `<div class="effect-badge">Card Ability</div>`;
+    html += `<h2 class="effect-title">QUEEN</h2>`;
+
+    if (queenSelectionState.step === 'order' && putBackCount >= 2) {
+        html += `<p class="effect-subtitle">Arrange the <strong>${putBackCount}</strong> cards returning to the top of the draw pile (<strong>#1</strong> is on top and drawn next).</p>`;
+        html += `<div class="effect-cards-grid" id="queenOrderContainer">`;
+        queenSelectionState.putBackIndices.forEach((cardIdx, pos) => {
+            const c = cards[cardIdx];
+            if (!c) return;
+            const isTop = pos === 0;
+            const posLabel = isTop ? '#1 TOP (Next Draw)' : `#${pos + 1}`;
+            const leftDisabled = pos === 0 ? 'disabled' : '';
+            const rightDisabled = pos === queenSelectionState.putBackIndices.length - 1 ? 'disabled' : '';
+            html += `<div class="queen-order-card">
+                <span class="queen-order-pos${isTop ? ' is-top' : ''}">${posLabel}</span>
+                <img src="${getCardImagePath(c.suit, c.rank)}" alt="${escapeHtml(c.rank)}" />
+                <div class="queen-move-controls">
+                    <button type="button" class="btn-cool queen-move-btn" ${leftDisabled} onclick="moveQueenPutBack(${pos}, -1)" title="Move closer to top">&larr;</button>
+                    <button type="button" class="btn-cool queen-move-btn" ${rightDisabled} onclick="moveQueenPutBack(${pos}, 1)" title="Move deeper into deck">&rarr;</button>
+                </div>
+            </div>`;
+        });
+        html += `</div>`;
+        html += `<div class="queen-modal-actions">
+            <button type="button" class="btn-cool" onclick="backToQueenPickStep()">&larr; Change Kept</button>
+            <button type="button" class="btn-accent" onclick="confirmQueenSelection()">Confirm Order</button>
+        </div>`;
+    } else {
+        const selectedCount = queenSelectionState.keepIndices.length;
+        html += `<p class="effect-subtitle">Fortune Seer — peeked at <strong>${cards.length}</strong> cards. Select <strong>${keepCount}</strong> card${keepCount === 1 ? '' : 's'} to keep in your hand (${selectedCount}/${keepCount} selected).</p>`;
+        html += `<div class="effect-cards-grid" id="queenCardsContainer">`;
+        cards.forEach((c, idx) => {
+            const isSelected = queenSelectionState.keepIndices.includes(idx);
+            const isMaxed = keepCount > 1 && selectedCount >= keepCount && !isSelected;
+            html += `<div class="queen-pick-card${isSelected ? ' selected' : ''}${isMaxed ? ' maxed' : ''}" onclick="toggleQueenKeepCard(${idx})">
+                <span class="queen-keep-badge">${isSelected ? 'KEEP' : '&nbsp;'}</span>
+                <img src="${getCardImagePath(c.suit, c.rank)}" alt="${escapeHtml(c.rank)}" />
+            </div>`;
+        });
+        html += `</div>`;
+        const canProceed = selectedCount === keepCount;
+        html += `<div class="queen-modal-actions">`;
+        if (putBackCount <= 1) {
+            html += `<button type="button" class="btn-accent" ${canProceed ? '' : 'disabled'} onclick="confirmQueenSelection()">Confirm Selection</button>`;
+        } else {
+            html += `<button type="button" class="btn-accent" ${canProceed ? '' : 'disabled'} onclick="proceedQueenOrderStep()">Next: Order ${putBackCount} Cards Back &rarr;</button>`;
+        }
+        html += `</div>`;
+    }
+
+    content.innerHTML = html;
+}
+
 function resolveEffect(payload) {
     document.getElementById('effectModal').style.display = 'none';
+    queenSelectionState.moveCount = null;
+    queenSelectionState.step = 'pick';
+    queenSelectionState.keepIndices = [];
+    queenSelectionState.putBackIndices = [];
     fetch(`/api/resolve-effect?${clientQueryParams()}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1006,25 +1151,14 @@ function renderEffectModal(state) {
         html += `</div>`;
     }
     else if (effect.type === 'QUEEN') {
-        html += `<p class="effect-subtitle">Fortune Seer — pick one card to keep in your hand and choose which remaining card goes back on top.</p>`;
-        html += `<div class="effect-cards-grid" id="queenCardsContainer">`;
-        effect.cards.forEach((c, idx) => {
-            const others = effect.cards.map((oc, oidx) => ({c: oc, idx: oidx})).filter(o => o.idx !== idx);
-            if (others.length === 2) {
-                html += `<div class="queen-choice-card">
-                    <img src="${getCardImagePath(c.suit, c.rank)}" alt="${escapeHtml(c.rank)}" />
-                    <div class="queen-order-label">Keep this, put back top:</div>
-                    <button type="button" class="btn-cool queen-order-btn" onclick="resolveEffect({keepIdx: ${idx}, order: 0})">${escapeHtml(others[0].c.rank)} of ${escapeHtml(others[0].c.suit)}</button>
-                    <button type="button" class="btn-cool queen-order-btn" onclick="resolveEffect({keepIdx: ${idx}, order: 1})">${escapeHtml(others[1].c.rank)} of ${escapeHtml(others[1].c.suit)}</button>
-                </div>`;
-            } else {
-                html += `<div class="queen-choice-card">
-                    <img src="${getCardImagePath(c.suit, c.rank)}" alt="${escapeHtml(c.rank)}" />
-                    <button type="button" class="btn-accent queen-order-btn" onclick="resolveEffect({keepIdx: ${idx}, order: 0})">Keep This</button>
-                </div>`;
-            }
-        });
-        html += `</div>`;
+        if (queenSelectionState.moveCount !== state.moveCount) {
+            queenSelectionState.moveCount = state.moveCount;
+            queenSelectionState.step = 'pick';
+            queenSelectionState.keepIndices = [];
+            queenSelectionState.putBackIndices = [];
+        }
+        renderQueenModalContent(state);
+        return;
     }
     else if (effect.type === 'JOKER') {
         html += `<p class="effect-subtitle">Select <strong>1 card</strong> to return to your hand, or <strong>2 cards</strong> to move to your stack.</p>`;
