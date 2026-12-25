@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/css/style.css?v=22" />
+    <link rel="stylesheet" href="/css/style.css?v=24" />
     <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js"></script>
 </head>
 <body>
@@ -30,7 +30,7 @@
                     </div>
                     <h1 class="brand-title">ACE'S</h1>
                 </div>
-                <button class="hud-btn" type="button" onclick="quitGame()" title="Return to Home Lobby">Home</button>
+                <button class="hud-btn" type="button" onclick="quitGame()" title="Return to Lobby Dashboard">&larr; Lobby</button>
                 <button class="hud-btn" type="button" onclick="openRulesModal()" title="View Rules &amp; Card Abilities">? Rules</button>
             </div>
 
@@ -56,13 +56,22 @@
                     <button id="liveMoveBtn" class="history-btn live-btn" type="button" onclick="goLive()" style="display:none;">Live</button>
                 </div>
 
-                <div class="hud-capsule speed-capsule">
-                    <label for="gameSpeedSlider" class="hud-label">Speed</label>
-                    <input id="gameSpeedSlider" type="range" min="0.1" max="10" step="0.1" value="1.0" oninput="updateGameSpeed(this.value)" onchange="updateGameSpeed(this.value)" />
+                <div class="hud-capsule speed-capsule" id="hudSpeedCapsule" title="CPU turn speed (set in game offer for multiplayer)">
+                    <label for="gameSpeedSlider" class="hud-label">CPU Speed</label>
+                    <input id="gameSpeedSlider" type="range" min="0.1" max="10" step="0.1" value="1.0" oninput="updateGameSpeed(this.value, false)" onchange="updateGameSpeed(this.value, true)" />
+                    <span id="hudSpeedLockedBadge" class="speed-locked-chip" style="display:none;" title="Decided in game offer">Offer</span>
                     <span id="gameSpeedValue" class="speed-value">1.0s</span>
                 </div>
             </div>
         </header>
+
+        <div class="spectator-banner" id="spectatorBanner" style="display:none;">
+            <div class="spectator-banner-info">
+                <span class="spectator-pill">SPECTATING</span>
+                <span id="spectatorBannerText">Watching live game.</span>
+            </div>
+            <button type="button" class="btn-cool spectator-back-btn" onclick="exitSpectatorMode()">&larr; Back to Lobby</button>
+        </div>
 
         <div class="cpu-action-banner" id="cpuActionBanner" style="display:none;"></div>
 
@@ -150,50 +159,138 @@
                         <button type="button" onclick="playAgain(true);" class="play-again-option">Same CPU Levels</button>
                     </div>
                 </div>
-                <button type="button" onclick="returnToHome()" class="victory-btn secondary">Main Menu</button>
+                <button type="button" onclick="returnToHome()" class="victory-btn secondary">Back to Lobby</button>
             </div>
         </div>
     </div>
 
-    <!-- Lobby / Start Screen Modal -->
+    <!-- TAT-Style Multiplayer Lobby & Game Offer Dashboard -->
     <div id="lobbyModal" class="modal-overlay lobby-overlay" style="display:flex;">
-        <div class="modal-content lobby-card">
-            <div class="lobby-emblem" aria-hidden="true">
-                <svg viewBox="0 0 64 64" width="44" height="44">
-                    <defs>
-                        <linearGradient id="lobbySpadeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                            <stop offset="0%" stop-color="#ffe082" />
-                            <stop offset="48%" stop-color="#fbbf24" />
-                            <stop offset="100%" stop-color="#f97316" />
-                        </linearGradient>
-                    </defs>
-                    <path d="M32 8 C32 8 52 25 52 38 C52 46 45 50.5 38.5 49.2 C35.5 48.5 33.5 46 33 43 L33 49 C33 52 35.5 54 39 55.5 L25 55.5 C28.5 54 31 52 31 49 L31 43 C30.5 46 28.5 48.5 25.5 49.2 C19 50.5 12 46 12 38 C12 25 32 8 32 8 Z" fill="url(#lobbySpadeGrad)" />
-                    <polygon points="32,22 38,33 32,41 26,33" fill="#081426" fill-opacity="0.7" />
-                    <polygon points="32,26 35.5,33 32,37.5 28.5,33" fill="url(#lobbySpadeGrad)" />
-                </svg>
-            </div>
-            <h1 class="lobby-title">ACE'S</h1>
-            <p class="lobby-subtitle">Build your sequence to Ace. Outsmart the table.</p>
-
-            <div class="lobby-field">
-                <label for="playerNameInput" class="field-label">Player Name</label>
-                <input type="text" id="playerNameInput" class="modern-input" placeholder="Enter your name" value="Player 1" />
-            </div>
-
-            <div class="lobby-field">
-                <span class="field-label">Opponents</span>
-                <input type="hidden" id="cpuCountInput" value="2" />
-                <div class="cpu-selector-pills" role="radiogroup" aria-label="Number of Opponents">
-                    <button type="button" class="cpu-pill" data-count="1" onclick="selectCpuCount(1)">1</button>
-                    <button type="button" class="cpu-pill active" data-count="2" onclick="selectCpuCount(2)">2</button>
-                    <button type="button" class="cpu-pill" data-count="3" onclick="selectCpuCount(3)">3</button>
-                    <button type="button" class="cpu-pill" data-count="4" onclick="selectCpuCount(4)">4</button>
-                    <button type="button" class="cpu-pill" data-count="5" onclick="selectCpuCount(5)">5</button>
+        <div class="modal-content lobby-dashboard">
+            <div class="lobby-top-bar">
+                <div class="lobby-top-brand">
+                    <div class="lobby-emblem-sm" aria-hidden="true">
+                        <svg viewBox="0 0 64 64" width="32" height="32">
+                            <defs>
+                                <linearGradient id="lobbySpadeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                                    <stop offset="0%" stop-color="#ffe082" />
+                                    <stop offset="48%" stop-color="#fbbf24" />
+                                    <stop offset="100%" stop-color="#f97316" />
+                                </linearGradient>
+                            </defs>
+                            <path d="M32 8 C32 8 52 25 52 38 C52 46 45 50.5 38.5 49.2 C35.5 48.5 33.5 46 33 43 L33 49 C33 52 35.5 54 39 55.5 L25 55.5 C28.5 54 31 52 31 49 L31 43 C30.5 46 28.5 48.5 25.5 49.2 C19 50.5 12 46 12 38 C12 25 32 8 32 8 Z" fill="url(#lobbySpadeGrad)" />
+                            <polygon points="32,22 38,33 32,41 26,33" fill="#081426" fill-opacity="0.7" />
+                            <polygon points="32,26 35.5,33 32,37.5 28.5,33" fill="url(#lobbySpadeGrad)" />
+                        </svg>
+                    </div>
+                    <div class="lobby-title-wrap">
+                        <h1 class="lobby-title">ACE'S</h1>
+                        <p class="lobby-subtitle">Register, post or accept a game offer, and play across any device or Wi-Fi.</p>
+                    </div>
+                </div>
+                <div class="lobby-top-actions">
+                    <span id="lobbyOnlinePill" class="lobby-online-pill"><span class="online-status-dot online"></span>Connected</span>
+                    <button type="button" id="copyInviteBtn" class="lobby-mini-btn" onclick="copyInviteLink()">Copy Invite Link</button>
+                    <button type="button" class="hud-btn" onclick="openRulesModal()">? Rules</button>
+                    <button type="button" class="lobby-reset-link" onclick="resetLobby()">Reset Lobby</button>
                 </div>
             </div>
+            <div id="inviteHint" class="invite-hint" style="display:none;"></div>
 
-            <button type="button" class="start-game-btn" onclick="startGame()">START GAME</button>
-            <button type="button" class="lobby-rules-link" onclick="openRulesModal()">How to Play &amp; Card Abilities</button>
+            <div class="lobby-grid">
+                <!-- Card 1: Register Player -->
+                <section class="lobby-panel">
+                    <div class="lobby-panel-header">
+                        <h2 class="lobby-panel-title">Register Player</h2>
+                        <span id="lobbyPlayerCountBadge" class="lobby-count-badge">0</span>
+                    </div>
+                    <div class="lobby-join-row">
+                        <input type="text" id="playerNameInput" class="modern-input" placeholder="Enter your name" value="" maxlength="24" onkeydown="if(event.key==='Enter') joinLobby();" />
+                        <button type="button" id="joinLobbyBtn" class="btn-cool lobby-join-btn" onclick="joinLobby()">Register</button>
+                        <button type="button" id="leaveLobbyBtn" class="btn-ghost lobby-leave-btn" onclick="leaveLobby()" style="display:none;">Unregister</button>
+                    </div>
+                    <div id="lobbyFeedback" class="lobby-feedback" role="alert" aria-live="polite"></div>
+                    <div id="lobbyPlayersList" class="lobby-players-box">
+                        <div class="lobby-empty-text">No players registered yet.</div>
+                    </div>
+                </section>
+
+                <!-- Card 2: Create Game Offer -->
+                <section class="lobby-panel">
+                    <div class="lobby-panel-header">
+                        <h2 class="lobby-panel-title">Create Game Offer</h2>
+                        <span id="offerSummaryPill" class="vote-summary-pill">2P + 2 CPUs · 1.0s</span>
+                    </div>
+
+                    <div class="lobby-field">
+                        <span class="field-label">Human Players</span>
+                        <div class="offer-pills-row" id="offerHumanPills" role="radiogroup" aria-label="Number of Human Players">
+                            <button type="button" class="cpu-pill" data-humans="1" onclick="selectOfferHumans(1)"><span class="vote-pill-num">1</span><span class="vote-pill-tally">Solo</span></button>
+                            <button type="button" class="cpu-pill active" data-humans="2" onclick="selectOfferHumans(2)"><span class="vote-pill-num">2</span><span class="vote-pill-tally">2P</span></button>
+                            <button type="button" class="cpu-pill" data-humans="3" onclick="selectOfferHumans(3)"><span class="vote-pill-num">3</span><span class="vote-pill-tally">3P</span></button>
+                            <button type="button" class="cpu-pill" data-humans="4" onclick="selectOfferHumans(4)"><span class="vote-pill-num">4</span><span class="vote-pill-tally">4P</span></button>
+                            <button type="button" class="cpu-pill" data-humans="5" onclick="selectOfferHumans(5)"><span class="vote-pill-num">5</span><span class="vote-pill-tally">5P</span></button>
+                            <button type="button" class="cpu-pill" data-humans="6" onclick="selectOfferHumans(6)"><span class="vote-pill-num">6</span><span class="vote-pill-tally">6P</span></button>
+                        </div>
+                    </div>
+
+                    <div class="lobby-field">
+                        <span class="field-label">CPU Count</span>
+                        <div class="offer-pills-row" id="offerCpuPills" role="radiogroup" aria-label="Number of CPUs">
+                            <button type="button" class="cpu-pill" data-cpus="0" onclick="selectOfferCpus(0)"><span class="vote-pill-num">0</span><span class="vote-pill-tally">PvP</span></button>
+                            <button type="button" class="cpu-pill" data-cpus="1" onclick="selectOfferCpus(1)"><span class="vote-pill-num">1</span><span class="vote-pill-tally"></span></button>
+                            <button type="button" class="cpu-pill active" data-cpus="2" onclick="selectOfferCpus(2)"><span class="vote-pill-num">2</span><span class="vote-pill-tally"></span></button>
+                            <button type="button" class="cpu-pill" data-cpus="3" onclick="selectOfferCpus(3)"><span class="vote-pill-num">3</span><span class="vote-pill-tally"></span></button>
+                            <button type="button" class="cpu-pill" data-cpus="4" onclick="selectOfferCpus(4)"><span class="vote-pill-num">4</span><span class="vote-pill-tally"></span></button>
+                            <button type="button" class="cpu-pill" data-cpus="5" onclick="selectOfferCpus(5)"><span class="vote-pill-num">5</span><span class="vote-pill-tally"></span></button>
+                        </div>
+                    </div>
+
+                    <div class="lobby-field">
+                        <div class="lobby-section-row">
+                            <label for="offerSpeedSlider" class="field-label">CPU Turn Speed (Universal)</label>
+                            <span id="offerSpeedValue" class="speed-value">1.0s</span>
+                        </div>
+                        <div class="lobby-speed-row">
+                            <span class="speed-edge-label">Fast</span>
+                            <input id="offerSpeedSlider" type="range" min="0.1" max="10" step="0.1" value="1.0" oninput="updateOfferSpeed(this.value)" onchange="updateOfferSpeed(this.value)" />
+                            <span class="speed-edge-label">Slow</span>
+                        </div>
+                    </div>
+
+                    <div class="lobby-field" id="offerTargetsSection">
+                        <span class="field-label">Target Players</span>
+                        <div id="offerTargetsList" class="target-chips-wrap">
+                            <button type="button" class="target-chip active" onclick="toggleOfferTarget('Any')">Any / Open to All</button>
+                        </div>
+                    </div>
+
+                    <button type="button" id="postOfferBtn" class="start-game-btn offer-submit-btn" onclick="submitGameOffer()">POST GAME OFFER</button>
+                    <div id="offerFeedback" class="lobby-feedback" role="alert" aria-live="polite"></div>
+                </section>
+
+                <!-- Card 3: Open Offers -->
+                <section class="lobby-panel">
+                    <div class="lobby-panel-header">
+                        <h2 class="lobby-panel-title">Open Offers</h2>
+                        <span id="openOffersCount" class="lobby-count-badge">0</span>
+                    </div>
+                    <div id="openOffersList" class="lobby-list-scroll">
+                        <div class="lobby-empty-text">No open offers yet — post one to start a game!</div>
+                    </div>
+                </section>
+
+                <!-- Card 4: Games in Progress -->
+                <section class="lobby-panel">
+                    <div class="lobby-panel-header">
+                        <h2 class="lobby-panel-title">Games in Progress</h2>
+                        <span id="activeGamesCount" class="lobby-count-badge">0</span>
+                    </div>
+                    <div id="activeGamesList" class="lobby-list-scroll">
+                        <div class="lobby-empty-text">No games in progress.</div>
+                    </div>
+                </section>
+            </div>
         </div>
     </div>
 
@@ -235,6 +332,6 @@
         </div>
     </div>
 
-    <script src="/js/app2.js?v=25"></script>
+    <script src="/js/app2.js?v=27"></script>
 </body>
 </html>

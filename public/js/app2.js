@@ -1,17 +1,78 @@
-// app2.js
+// app2.js — Ace's Online Multiplayer Client (TAT-Style Offer System)
 
-const MY_PLAYER_ID = 'p1'; // Hardcoded for this simple frontend
 const CARD_BACK_SRC = '/images/cards/card-back.svg';
+const DEFAULT_GAME_SPEED = 1.0;
+const MIN_GAME_SPEED = 0.1;
+const MAX_GAME_SPEED = 10.0;
+
+function generateUuid() {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+    }
+    return 'b-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+function resolveBrowserId() {
+    let baseId = localStorage.getItem('aces_browser_id');
+    if (!baseId) {
+        baseId = generateUuid();
+        localStorage.setItem('aces_browser_id', baseId);
+    }
+    const params = new URLSearchParams(window.location.search);
+    const seatKey = (params.get('seat') || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    return seatKey ? `${baseId}-seat-${seatKey}` : baseId;
+}
+
+const MY_BROWSER_ID = resolveBrowserId();
+
+let myPlayerId = null;
+let currentGameId = null;
+let spectatingGameId = null;
+
+// Offer builder state
+let offerHumans = 2;
+let offerCpus = 2;
+let offerSpeed = DEFAULT_GAME_SPEED;
+let offerTargetIds = []; // empty = Any / Open to All
+
+// Live speed slider state (solo games only)
+let serverGameSpeed = DEFAULT_GAME_SPEED;
+let localSpeedInteractionUntil = 0;
+let speedCommitTimer = null;
+let lastSpeedSentAt = 0;
+let pendingSpeedValue = null;
+
+let isDragging = false;
+let hasFiredConfetti = false;
+let hasClosedGameOverModal = false;
+
+let gameHistory = [];
+let isViewingHistory = false;
+let historyIndex = 0;
+let stateGeneration = 0;
+
+let pollTimerId = null;
+let pollInFlight = false;
+let lastMoveCount = -1;
+let lastRenderedGameId = null;
+let lastRenderedMoveCount = null;
+let lastRenderedGameOver = null;
+let lastRenderedPlayerId = null;
+let lastRenderedEffectKey = null;
+let lastRenderedLobbyKey = null;
+let lastRenderedPhase = null;
+let lobbyFeedbackTimer = null;
+let offerFeedbackTimer = null;
 
 document.addEventListener('keydown', (e) => {
     const tag = e.target && e.target.tagName;
     if (e.key === 'ArrowLeft') {
         if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-        if (!window.currentGameState && !isViewingHistory) return;
+        if (!window.currentGameState || window.currentGameState.phase === 'LOBBY') return;
         prevMove();
     } else if (e.key === 'ArrowRight') {
         if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-        if (!window.currentGameState && !isViewingHistory) return;
+        if (!window.currentGameState || window.currentGameState.phase === 'LOBBY') return;
         nextMove();
     } else if (e.key === 'Escape') {
         closeRulesModal();
@@ -31,25 +92,170 @@ function escapeHtml(value) {
         .replace(/'/g, '&#39;');
 }
 
+function browserParam() {
+    return `browserId=${encodeURIComponent(MY_BROWSER_ID)}`;
+}
+
+function gameParam(overrideId) {
+    const gid = overrideId !== undefined ? overrideId : (currentGameId || spectatingGameId || '');
+    return gid ? `&gameId=${encodeURIComponent(gid)}` : '';
+}
+
+function clampGameSpeed(val) {
+    const num = parseFloat(val);
+    if (!Number.isFinite(num)) return DEFAULT_GAME_SPEED;
+    return Math.min(MAX_GAME_SPEED, Math.max(MIN_GAME_SPEED, num));
+}
+
+function getGameSpeedSeconds() {
+    return serverGameSpeed;
+}
+
+function updateHudSpeedUI(data) {
+    const slider = document.getElementById('gameSpeedSlider');
+    const lockedBadge = document.getElementById('hudSpeedLockedBadge');
+    const valueEl = document.getElementById('gameSpeedValue');
+    if (!slider || !valueEl) return;
+
+    const cpuCount = typeof data.cpuCount === 'number'
+        ? data.cpuCount
+        : ((data.players || []).filter(p => !p.isPc).length);
+    const isLocked = Boolean(data.speedLocked || data.isSpectator);
+    const speed = clampGameSpeed(data.gameSpeed ?? serverGameSpeed);
+
+    if (cpuCount === 0) {
+        slider.style.display = 'none';
+        if (lockedBadge) lockedBadge.style.display = 'none';
+        valueEl.textContent = 'No CPUs';
+    } else if (isLocked) {
+        slider.style.display = 'none';
+        if (lockedBadge) lockedBadge.style.display = 'inline-block';
+        valueEl.textContent = speed.toFixed(1) + 's';
+    } else {
+        slider.style.display = '';
+        if (lockedBadge) lockedBadge.style.display = 'none';
+        if (performance.now() > localSpeedInteractionUntil) {
+            serverGameSpeed = speed;
+            slider.value = String(speed);
+            valueEl.textContent = speed.toFixed(1) + 's';
+        }
+    }
+}
+
+function sendSpeedToServer(speed) {
+    if (!currentGameId) return;
+    const clamped = clampGameSpeed(speed);
+    lastSpeedSentAt = performance.now();
+    fetch(`/api/speed?speed=${encodeURIComponent(clamped)}&${browserParam()}${gameParam(currentGameId)}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(r => r.json())
+        .then(data => {
+            if (data && typeof data.gameSpeed === 'number') {
+                serverGameSpeed = clampGameSpeed(data.gameSpeed);
+            }
+        })
+        .catch(() => {});
+}
+
+function updateGameSpeed(val, isFinalCommit = false) {
+    const clamped = clampGameSpeed(val);
+    serverGameSpeed = clamped;
+    localSpeedInteractionUntil = performance.now() + 700;
+    const slider = document.getElementById('gameSpeedSlider');
+    const valueEl = document.getElementById('gameSpeedValue');
+    if (slider) slider.value = String(clamped);
+    if (valueEl) valueEl.textContent = clamped.toFixed(1) + 's';
+
+    if (isFinalCommit) {
+        if (speedCommitTimer !== null) {
+            clearTimeout(speedCommitTimer);
+            speedCommitTimer = null;
+        }
+        pendingSpeedValue = null;
+        sendSpeedToServer(clamped);
+        return;
+    }
+
+    const now = performance.now();
+    if (now - lastSpeedSentAt >= 80) {
+        sendSpeedToServer(clamped);
+    } else {
+        pendingSpeedValue = clamped;
+        if (speedCommitTimer === null) {
+            speedCommitTimer = setTimeout(() => {
+                speedCommitTimer = null;
+                if (pendingSpeedValue !== null) {
+                    const toSend = pendingSpeedValue;
+                    pendingSpeedValue = null;
+                    sendSpeedToServer(toSend);
+                }
+            }, Math.max(20, 80 - (now - lastSpeedSentAt)));
+        }
+    }
+}
+
+function setLobbyFeedback(message, isOk = false) {
+    const el = document.getElementById('lobbyFeedback');
+    if (!el) return;
+    if (lobbyFeedbackTimer !== null) {
+        clearTimeout(lobbyFeedbackTimer);
+        lobbyFeedbackTimer = null;
+    }
+    el.textContent = message || '';
+    el.className = `lobby-feedback${isOk ? ' ok' : ''}`;
+    if (message && isOk) {
+        lobbyFeedbackTimer = setTimeout(() => {
+            el.textContent = '';
+            el.className = 'lobby-feedback';
+        }, 3200);
+    }
+}
+
+function setOfferFeedback(message, isOk = false) {
+    const el = document.getElementById('offerFeedback');
+    if (!el) return;
+    if (offerFeedbackTimer !== null) {
+        clearTimeout(offerFeedbackTimer);
+        offerFeedbackTimer = null;
+    }
+    el.textContent = message || '';
+    el.className = `lobby-feedback${isOk ? ' ok' : ''}`;
+    if (message && isOk) {
+        offerFeedbackTimer = setTimeout(() => {
+            el.textContent = '';
+            el.className = 'lobby-feedback';
+        }, 3500);
+    }
+}
+
+function setConnectionStatus(connected) {
+    const pill = document.getElementById('lobbyOnlinePill');
+    if (!pill) return;
+    if (connected) {
+        pill.className = 'lobby-online-pill';
+        pill.innerHTML = '<span class="online-status-dot online"></span>Connected';
+    } else {
+        pill.className = 'lobby-online-pill disconnected';
+        pill.innerHTML = '<span class="online-status-dot away"></span>Reconnecting...';
+    }
+}
+
 function formatPlayerNameHtml(player) {
-    if (player.id === MY_PLAYER_ID) {
+    if (myPlayerId && player.id === myPlayerId) {
         return `<span class="player-name">${escapeHtml(player.name)}</span><span class="you-chip">YOU</span>`;
+    }
+    if (player.isPc) {
+        const dotCls = player.isOnline === false ? 'away' : 'online';
+        const statusTitle = player.isOnline === false ? 'Away / Disconnected' : 'Online';
+        return `<span class="online-status-dot ${dotCls}" title="${statusTitle}"></span><span class="player-name">${escapeHtml(player.name)}</span><span class="human-chip">PLAYER</span>`;
     }
     const match = /^(.+?)\s*\((L\d+)\)$/.exec(player.name || '');
     if (match) {
         return `<span class="player-name">${escapeHtml(match[1])}</span><span class="level-chip">${escapeHtml(match[2])}</span>`;
     }
     return `<span class="player-name">${escapeHtml(player.name)}</span>`;
-}
-
-function selectCpuCount(count) {
-    const parsed = Math.max(1, Math.min(5, parseInt(count, 10) || 2));
-    const input = document.getElementById('cpuCountInput');
-    if (input) input.value = String(parsed);
-    document.querySelectorAll('.cpu-pill').forEach(btn => {
-        const btnCount = parseInt(btn.getAttribute('data-count'), 10);
-        btn.classList.toggle('active', btnCount === parsed);
-    });
 }
 
 function openRulesModal() {
@@ -62,7 +268,7 @@ function closeRulesModal() {
     if (modal) modal.style.display = 'none';
 }
 
-function getSeatPosition(idx, totalPlayers) {
+function getSeatPosition(visualIdx, totalPlayers) {
     const presets = {
         2: [{ x: 50, y: 81.5 }, { x: 50, y: 15 }],
         3: [{ x: 50, y: 81.5 }, { x: 21, y: 27 }, { x: 79, y: 27 }],
@@ -71,12 +277,12 @@ function getSeatPosition(idx, totalPlayers) {
         6: [{ x: 50, y: 81.5 }, { x: 19, y: 67 }, { x: 23, y: 23 }, { x: 50, y: 15 }, { x: 77, y: 23 }, { x: 81, y: 67 }]
     };
     const preset = presets[totalPlayers];
-    if (preset && preset[idx]) return preset[idx];
-    const angleDeg = 90 + (360 / totalPlayers) * idx;
+    if (preset && preset[visualIdx]) return preset[visualIdx];
+    const angleDeg = 90 + (360 / totalPlayers) * visualIdx;
     const rad = angleDeg * (Math.PI / 180);
     return {
-        x: 50 + Math.cos(rad) * 38,
-        y: 50 + Math.sin(rad) * 35
+        x: 50 + Math.cos(rad) * 41,
+        y: 49 + Math.sin(rad) * 35
     };
 }
 
@@ -87,27 +293,22 @@ function getCardImagePath(suit, rank) {
         'SIX': '6', 'SEVEN': '7', 'EIGHT': '8', 'NINE': '9', 'TEN': '10',
         'JACK': 'jack', 'QUEEN': 'queen', 'KING': 'king'
     };
-    const r = rankMap[rank] || rank.toLowerCase();
-    const s = suit.toLowerCase();
+    const r = rankMap[rank] || String(rank || '').toLowerCase();
+    const s = String(suit || '').toLowerCase();
     return `/images/cards/${r}_of_${s}.png`;
 }
 
-let isDragging = false;
-let hasFiredConfetti = false;
-let hasClosedGameOverModal = false;
-
-let gameHistory = [];
-let isViewingHistory = false;
-let historyIndex = 0;
-let stateGeneration = 0;
-
-function resetGameUI() {
-    cancelCpuTimer({ invalidateInFlight: true });
-    window.currentGameState = null;
+function clearBoardForLobby() {
+    currentGameId = null;
     gameHistory = [];
     isViewingHistory = false;
     historyIndex = 0;
     lastMoveCount = -1;
+    lastRenderedGameId = null;
+    lastRenderedMoveCount = null;
+    lastRenderedGameOver = null;
+    lastRenderedPlayerId = null;
+    lastRenderedEffectKey = null;
     hasFiredConfetti = false;
     hasClosedGameOverModal = false;
     isDragging = false;
@@ -120,10 +321,16 @@ function resetGameUI() {
     if (humanHandContainer) humanHandContainer.innerHTML = '';
 
     const pokerTable = document.getElementById('poker-table');
-    if (pokerTable) pokerTable.removeAttribute('data-players');
+    if (pokerTable) {
+        pokerTable.removeAttribute('data-players');
+        pokerTable.removeAttribute('data-many-players');
+    }
 
     const drawPileCount = document.getElementById('drawPileCount');
     if (drawPileCount) drawPileCount.textContent = '0';
+
+    const deckPile = document.getElementById('deckPile');
+    if (deckPile) deckPile.classList.remove('must-draw');
 
     const bottomCardContainer = document.getElementById('bottomCardContainer');
     if (bottomCardContainer) bottomCardContainer.style.display = 'none';
@@ -134,21 +341,8 @@ function resetGameUI() {
     const turnIndicator = document.getElementById('turnIndicator');
     if (turnIndicator) turnIndicator.textContent = '...';
 
-    const turnDirBadge = document.getElementById('turnDirBadge');
-    const turnDirIcon = document.getElementById('turnDirIcon');
-    const turnDirText = document.getElementById('turnDirText');
-    if (turnDirBadge) {
-        turnDirBadge.className = 'turn-dir-badge cw';
-        turnDirBadge.title = 'Turn Direction: Clockwise';
-    }
-    if (turnDirIcon) turnDirIcon.textContent = '↻';
-    if (turnDirText) turnDirText.textContent = 'CW';
-
-    const tableTurnRing = document.getElementById('tableTurnRing');
-    if (tableTurnRing) tableTurnRing.className = 'table-turn-ring cw';
-
     const gameMessage = document.getElementById('gameMessage');
-    if (gameMessage) gameMessage.textContent = 'Waiting to start...';
+    if (gameMessage) gameMessage.textContent = 'Waiting in lobby...';
 
     const skipButton = document.getElementById('skipButton');
     if (skipButton) skipButton.style.display = 'none';
@@ -158,6 +352,9 @@ function resetGameUI() {
         cpuActionBanner.style.display = 'none';
         cpuActionBanner.textContent = '';
     }
+
+    const spectatorBanner = document.getElementById('spectatorBanner');
+    if (spectatorBanner) spectatorBanner.style.display = 'none';
 
     updateTimeTravelUI(null);
 
@@ -182,15 +379,505 @@ function resetGameUI() {
     if (confettiContainer) confettiContainer.innerHTML = '';
 
     document.querySelectorAll('.flying-card-ghost, .effect-toast').forEach(el => el.remove());
+}
+
+function getLobbyMemberForMe(lobby) {
+    if (!lobby || !Array.isArray(lobby.players)) return null;
+    return lobby.players.find(p => p.isYou) || null;
+}
+
+// === Offer Builder Controls ===
+function updateOfferBuilderUI(lobby) {
+    document.querySelectorAll('#offerHumanPills .cpu-pill').forEach(btn => {
+        const val = parseInt(btn.getAttribute('data-humans'), 10);
+        btn.classList.toggle('active', val === offerHumans);
+    });
+
+    if (offerHumans === 1 && offerCpus === 0) {
+        offerCpus = 1;
+    }
+
+    document.querySelectorAll('#offerCpuPills .cpu-pill').forEach(btn => {
+        const val = parseInt(btn.getAttribute('data-cpus'), 10);
+        const disabled = (offerHumans === 1 && val === 0);
+        btn.disabled = disabled;
+        btn.classList.toggle('active', val === offerCpus);
+    });
+
+    const speedSlider = document.getElementById('offerSpeedSlider');
+    const speedVal = document.getElementById('offerSpeedValue');
+    if (speedSlider) speedSlider.value = String(offerSpeed);
+    if (speedVal) speedVal.textContent = offerSpeed.toFixed(1) + 's';
+
+    const summaryPill = document.getElementById('offerSummaryPill');
+    if (summaryPill) {
+        const hLabel = offerHumans === 1 ? 'Solo' : `${offerHumans}P`;
+        const cLabel = offerCpus === 0 ? '0 CPUs' : `${offerCpus} CPU${offerCpus === 1 ? '' : 's'}`;
+        summaryPill.textContent = `${hLabel} + ${cLabel} · ${offerSpeed.toFixed(1)}s`;
+    }
+
+    const targetsSection = document.getElementById('offerTargetsSection');
+    if (targetsSection) {
+        targetsSection.style.display = offerHumans === 1 ? 'none' : 'block';
+    }
+
+    const postBtn = document.getElementById('postOfferBtn');
+    if (postBtn) {
+        postBtn.textContent = offerHumans === 1 ? 'START SOLO GAME' : 'POST GAME OFFER';
+        const myMember = getLobbyMemberForMe(lobby);
+        postBtn.disabled = Boolean(myMember && myMember.isBusy);
+    }
+
+    // Target chips
+    const targetsList = document.getElementById('offerTargetsList');
+    if (targetsList) {
+        const others = ((lobby && Array.isArray(lobby.players)) ? lobby.players : []).filter(p => !p.isYou);
+        // Prune target IDs no longer in lobby
+        const validIds = new Set(others.map(p => p.id));
+        offerTargetIds = offerTargetIds.filter(id => validIds.has(id));
+
+        const anyActive = offerTargetIds.length === 0;
+        let html = `<button type="button" class="target-chip${anyActive ? ' active' : ''}" onclick="toggleOfferTarget('Any')">Any / Open to All</button>`;
+        others.forEach(p => {
+            const active = offerTargetIds.includes(p.id);
+            html += `<button type="button" class="target-chip${active ? ' active' : ''}" onclick="toggleOfferTarget('${escapeHtml(p.id)}')">${escapeHtml(p.name)}</button>`;
+        });
+        targetsList.innerHTML = html;
+    }
+}
+
+function selectOfferHumans(count) {
+    offerHumans = Math.max(1, Math.min(6, parseInt(count, 10) || 2));
+    if (offerHumans === 1 && offerCpus === 0) {
+        offerCpus = 1;
+    }
+    const lobby = window.currentGameState && window.currentGameState.lobby;
+    updateOfferBuilderUI(lobby);
+}
+
+function selectOfferCpus(count) {
+    const parsed = Math.max(0, Math.min(5, parseInt(count, 10) || 0));
+    if (offerHumans === 1 && parsed === 0) return;
+    offerCpus = parsed;
+    const lobby = window.currentGameState && window.currentGameState.lobby;
+    updateOfferBuilderUI(lobby);
+}
+
+function updateOfferSpeed(val) {
+    offerSpeed = clampGameSpeed(val);
+    const lobby = window.currentGameState && window.currentGameState.lobby;
+    updateOfferBuilderUI(lobby);
+}
+
+function toggleOfferTarget(id) {
+    if (id === 'Any') {
+        offerTargetIds = [];
+    } else {
+        const idx = offerTargetIds.indexOf(id);
+        if (idx >= 0) {
+            offerTargetIds.splice(idx, 1);
+        } else {
+            offerTargetIds.push(id);
+        }
+    }
+    const lobby = window.currentGameState && window.currentGameState.lobby;
+    updateOfferBuilderUI(lobby);
+}
+
+function submitGameOffer() {
+    const state = window.currentGameState;
+    const lobby = state && state.lobby;
+    const myMember = getLobbyMemberForMe(lobby);
+
+    const doCreate = () => {
+        const targetsParam = offerHumans > 1 && offerTargetIds.length > 0
+            ? offerTargetIds.join(',')
+            : 'Any';
+        const url = `/api/offers/create?humanSeats=${encodeURIComponent(offerHumans)}&cpuCount=${encodeURIComponent(offerCpus)}&cpuSpeed=${encodeURIComponent(offerSpeed)}&targets=${encodeURIComponent(targetsParam)}&${browserParam()}`;
+        return fetch(url, { method: 'POST', cache: 'no-store' })
+            .then(r => r.json())
+            .then(res => {
+                if (res && res.status === 'error') {
+                    setOfferFeedback(res.error || 'Could not create offer.', false);
+                    return;
+                }
+                if (res && res.gameStarted) {
+                    spectatingGameId = null;
+                    setOfferFeedback('', true);
+                } else {
+                    setOfferFeedback('Offer posted! Waiting for players to accept...', true);
+                }
+                lastRenderedLobbyKey = null;
+                pollInFlight = false;
+                return fetchGameState();
+            })
+            .catch(() => setOfferFeedback('Network error posting offer.', false));
+    };
+
+    if (!myMember) {
+        const nameInput = document.getElementById('playerNameInput');
+        const rawName = (nameInput ? nameInput.value : '').trim();
+        if (!rawName) {
+            setLobbyFeedback('Please enter your name and register first.', false);
+            if (nameInput) nameInput.focus();
+            return;
+        }
+        joinLobby(rawName).then(ok => {
+            if (ok) doCreate();
+        });
+        return;
+    }
+
+    doCreate();
+}
+
+function acceptOffer(offerId) {
+    const state = window.currentGameState;
+    const myMember = getLobbyMemberForMe(state && state.lobby);
+    if (!myMember) {
+        setOfferFeedback('Register your player name first to accept offers.', false);
+        const nameInput = document.getElementById('playerNameInput');
+        if (nameInput) nameInput.focus();
+        return;
+    }
+    fetch(`/api/offers/accept?offerId=${encodeURIComponent(offerId)}&${browserParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(r => r.json())
+        .then(res => {
+            if (res && res.status === 'error') {
+                setOfferFeedback(res.error || 'Could not accept offer.', false);
+                return;
+            }
+            if (res && res.gameStarted) {
+                spectatingGameId = null;
+            }
+            lastRenderedLobbyKey = null;
+            pollInFlight = false;
+            return fetchGameState();
+        })
+        .catch(() => setOfferFeedback('Network error accepting offer.', false));
+}
+
+function startOfferNow(offerId) {
+    fetch(`/api/offers/start?offerId=${encodeURIComponent(offerId)}&${browserParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(r => r.json())
+        .then(res => {
+            if (res && res.status === 'error') {
+                setOfferFeedback(res.error || 'Could not start offer.', false);
+                return;
+            }
+            spectatingGameId = null;
+            lastRenderedLobbyKey = null;
+            pollInFlight = false;
+            return fetchGameState();
+        })
+        .catch(() => {});
+}
+
+function leaveOffer(offerId) {
+    fetch(`/api/offers/leave?offerId=${encodeURIComponent(offerId)}&${browserParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(() => {
+            lastRenderedLobbyKey = null;
+            pollInFlight = false;
+            return fetchGameState();
+        })
+        .catch(() => {});
+}
+
+function cancelOffer(offerId) {
+    fetch(`/api/offers/cancel?offerId=${encodeURIComponent(offerId)}&${browserParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(() => {
+            lastRenderedLobbyKey = null;
+            pollInFlight = false;
+            return fetchGameState();
+        })
+        .catch(() => {});
+}
+
+function watchOrRejoinGame(gameId, isParticipant) {
+    if (isParticipant) {
+        spectatingGameId = null;
+    } else {
+        spectatingGameId = gameId;
+    }
+    lastRenderedGameId = null;
+    lastRenderedMoveCount = null;
+    pollInFlight = false;
+    fetchGameState();
+}
+
+function exitSpectatorMode() {
+    spectatingGameId = null;
+    lastRenderedPhase = null;
+    lastRenderedLobbyKey = null;
+    pollInFlight = false;
+    fetchGameState();
+}
+
+function renderLobbyDashboard(state) {
+    if (lastRenderedPhase !== 'LOBBY') {
+        clearBoardForLobby();
+        lastRenderedPhase = 'LOBBY';
+    }
 
     const lobbyModal = document.getElementById('lobbyModal');
     if (lobbyModal) lobbyModal.style.display = 'flex';
+
+    const lobby = state.lobby || { version: 0, players: [], offers: [], activeGames: [] };
+    const lobbyKey = JSON.stringify({ lobby, yourPlayerId: state.yourPlayerId });
+    if (lobbyKey === lastRenderedLobbyKey) {
+        return;
+    }
+    lastRenderedLobbyKey = lobbyKey;
+
+    const players = Array.isArray(lobby.players) ? lobby.players : [];
+    const offers = Array.isArray(lobby.offers) ? lobby.offers : [];
+    const activeGames = Array.isArray(lobby.activeGames) ? lobby.activeGames : [];
+    const myMember = getLobbyMemberForMe(lobby);
+
+    // 1. Register Player Panel
+    const playerBadge = document.getElementById('lobbyPlayerCountBadge');
+    if (playerBadge) playerBadge.textContent = String(players.length);
+
+    const joinBtn = document.getElementById('joinLobbyBtn');
+    const leaveBtn = document.getElementById('leaveLobbyBtn');
+    if (joinBtn) joinBtn.textContent = myMember ? 'Update' : 'Register';
+    if (leaveBtn) leaveBtn.style.display = (myMember && !myMember.isBusy) ? 'inline-flex' : 'none';
+
+    const playersList = document.getElementById('lobbyPlayersList');
+    if (playersList) {
+        if (players.length === 0) {
+            playersList.innerHTML = `<div class="lobby-empty-text">No players registered yet.</div>`;
+        } else {
+            playersList.innerHTML = players.map(p => {
+                const dotCls = p.isOnline === false ? 'away' : 'online';
+                const youChip = p.isYou ? `<span class="you-chip">YOU</span>` : '';
+                const statusChip = p.isBusy
+                    ? `<span class="status-chip busy">In Game</span>`
+                    : `<span class="status-chip available">Available</span>`;
+                const removeBtn = !p.isBusy
+                    ? `<button type="button" class="lobby-kick-btn" title="Remove from lobby" onclick="leaveLobby('${escapeHtml(p.id)}')">&times;</button>`
+                    : '';
+                return `<div class="lobby-player-row${p.isYou ? ' is-you' : ''}">
+                    <div class="lobby-player-left">
+                        <span class="online-status-dot ${dotCls}" title="${p.isOnline === false ? 'Away' : 'Online'}"></span>
+                        <span class="lobby-player-name">${escapeHtml(p.name)}</span>
+                        ${youChip}
+                    </div>
+                    <div class="lobby-player-right">
+                        ${statusChip}
+                        ${removeBtn}
+                    </div>
+                </div>`;
+            }).join('');
+        }
+    }
+
+    // 2. Offer Builder Panel
+    updateOfferBuilderUI(lobby);
+
+    // 3. Open Offers Panel
+    const offersBadge = document.getElementById('openOffersCount');
+    if (offersBadge) offersBadge.textContent = String(offers.length);
+
+    const offersList = document.getElementById('openOffersList');
+    if (offersList) {
+        if (offers.length === 0) {
+            offersList.innerHTML = `<div class="lobby-empty-text">No open offers yet — post one to start a game!</div>`;
+        } else {
+            offersList.innerHTML = offers.map(o => {
+                const joined = Array.isArray(o.joinedPlayers) ? o.joinedPlayers : [];
+                const targets = Array.isArray(o.targets) ? o.targets : [];
+                const isPrivate = targets.length > 0;
+                const invitedNames = targets.filter(t => t.id !== o.creatorId).map(t => t.name);
+                const joinedNames = joined.map(j => j.name).join(', ');
+                const spdText = Number(o.cpuSpeed || 1).toFixed(1) + 's';
+                const cpuBadge = o.cpuCount === 0 ? '0 CPUs (PvP)' : `${o.cpuCount} CPU${o.cpuCount === 1 ? '' : 's'}`;
+                const levelTag = o.hasFixedLevels ? `<span class="offer-badge">Same Levels</span>` : '';
+                const privateTag = isPrivate
+                    ? `<span class="offer-badge private">Invite: ${escapeHtml(invitedNames.join(', ') || 'Group')}</span>`
+                    : '';
+
+                let actionsHtml = '';
+                if (o.canAccept) {
+                    const label = o.humanSeats === 2
+                        ? 'Accept & Start'
+                        : `Join (${joined.length}/${o.humanSeats})`;
+                    actionsHtml += `<button type="button" class="btn-accent offer-action-btn" onclick="acceptOffer(${o.id})">${label}</button>`;
+                }
+                if (o.canStartNow) {
+                    actionsHtml += `<button type="button" class="btn-cool offer-action-btn" onclick="startOfferNow(${o.id})">Start Now (${joined.length}P)</button>`;
+                }
+                if (o.isJoined && !o.isCreator) {
+                    actionsHtml += `<button type="button" class="btn-ghost offer-action-btn" onclick="leaveOffer(${o.id})">Leave</button>`;
+                }
+                if (o.isCreator) {
+                    actionsHtml += `<button type="button" class="btn-ghost offer-action-btn" onclick="cancelOffer(${o.id})">Cancel</button>`;
+                }
+                if (!actionsHtml) {
+                    const reason = !myMember
+                        ? 'Register to accept'
+                        : (myMember.isBusy ? 'Finish your game first' : (isPrivate ? 'Private invite' : 'Waiting'));
+                    actionsHtml = `<span class="offer-joined-line">${reason}</span>`;
+                }
+
+                return `<div class="offer-item-card${o.isCreator || o.isJoined ? ' is-mine' : ''}">
+                    <div class="offer-item-top">
+                        <span class="offer-creator-name">${escapeHtml(o.creatorName)}</span>
+                        <div class="offer-meta-badges">
+                            <span class="offer-badge">${joined.length}/${o.humanSeats} Humans</span>
+                            <span class="offer-badge">${cpuBadge}</span>
+                            ${o.cpuCount > 0 ? `<span class="offer-badge speed">${spdText} CPU</span>` : ''}
+                            ${levelTag}
+                            ${privateTag}
+                        </div>
+                    </div>
+                    <div class="offer-joined-line">Joined: ${escapeHtml(joinedNames || o.creatorName)}</div>
+                    <div class="offer-actions">${actionsHtml}</div>
+                </div>`;
+            }).join('');
+        }
+    }
+
+    // 4. Games in Progress Panel
+    const gamesBadge = document.getElementById('activeGamesCount');
+    if (gamesBadge) gamesBadge.textContent = String(activeGames.length);
+
+    const gamesList = document.getElementById('activeGamesList');
+    if (gamesList) {
+        if (activeGames.length === 0) {
+            gamesList.innerHTML = `<div class="lobby-empty-text">No games in progress.</div>`;
+        } else {
+            gamesList.innerHTML = activeGames.map(g => {
+                const names = Array.isArray(g.playerNames) ? g.playerNames.join(', ') : '';
+                const cpuText = g.cpuCount > 0 ? ` + ${g.cpuCount} CPU${g.cpuCount === 1 ? '' : 's'} (${Number(g.gameSpeed).toFixed(1)}s)` : ' (PvP)';
+                const btnLabel = g.isParticipant ? 'Rejoin &rarr;' : 'Watch Live &rarr;';
+                const btnClass = g.isParticipant ? 'btn-accent' : 'btn-cool';
+                return `<div class="active-game-row">
+                    <div class="active-game-top">
+                        <span class="active-game-players">${escapeHtml(names || 'Game')}${escapeHtml(cpuText)}</span>
+                        <button type="button" class="${btnClass} offer-action-btn" onclick="watchOrRejoinGame('${escapeHtml(g.gameId)}', ${g.isParticipant ? 'true' : 'false'})">${btnLabel}</button>
+                    </div>
+                    <div class="offer-joined-line">Turn: ${escapeHtml(g.currentTurnName || '...')} · Move ${g.moveCount || 0}</div>
+                </div>`;
+            }).join('');
+        }
+    }
+}
+
+function joinLobby(customName) {
+    const nameInput = document.getElementById('playerNameInput');
+    const rawName = (customName !== undefined ? customName : (nameInput ? nameInput.value : '')).trim();
+    if (!rawName) {
+        setLobbyFeedback('Please enter your player name first.', false);
+        if (nameInput) nameInput.focus();
+        return Promise.resolve(false);
+    }
+    localStorage.setItem('aces_player_name', rawName);
+    if (nameInput && nameInput.value !== rawName) nameInput.value = rawName;
+
+    return fetch(`/api/lobby/join?name=${encodeURIComponent(rawName)}&${browserParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(r => r.json())
+        .then(res => {
+            if (res && res.status === 'error') {
+                setLobbyFeedback(res.error || 'Could not register.', false);
+                return false;
+            }
+            setLobbyFeedback('Registered in lobby!', true);
+            lastRenderedLobbyKey = null;
+            pollInFlight = false;
+            return fetchGameState().then(() => true);
+        })
+        .catch(() => {
+            setLobbyFeedback('Could not reach server.', false);
+            return false;
+        });
+}
+
+function leaveLobby(targetId) {
+    let url = `/api/lobby/leave?${browserParam()}`;
+    if (targetId) {
+        url += `&targetId=${encodeURIComponent(targetId)}`;
+    }
+    fetch(url, { method: 'POST', cache: 'no-store' })
+        .then(r => r.json())
+        .then(res => {
+            if (res && res.status === 'error') {
+                setLobbyFeedback(res.error || 'Could not remove player.', false);
+            }
+            lastRenderedLobbyKey = null;
+            pollInFlight = false;
+            return fetchGameState();
+        })
+        .catch(() => {});
+}
+
+function resetLobby() {
+    if (!confirm('Reset the lobby and clear all offers, games, and registered players?')) return;
+    spectatingGameId = null;
+    currentGameId = null;
+    fetch(`/api/lobby/reset?${browserParam()}`, { method: 'POST', cache: 'no-store' })
+        .then(() => {
+            lastRenderedLobbyKey = null;
+            setLobbyFeedback('Lobby reset.', true);
+            setOfferFeedback('', true);
+            pollInFlight = false;
+            return fetchGameState();
+        })
+        .catch(() => {});
+}
+
+function copyInviteLink() {
+    const url = window.location.origin + window.location.pathname;
+    const btn = document.getElementById('copyInviteBtn');
+    const hint = document.getElementById('inviteHint');
+    const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+
+    const onCopied = () => {
+        if (btn) {
+            const prev = btn.textContent;
+            btn.textContent = 'Copied!';
+            setTimeout(() => { btn.textContent = prev || 'Copy Invite Link'; }, 1800);
+        }
+        if (hint) {
+            if (isLocal) {
+                hint.style.display = 'block';
+                hint.textContent = 'Tip: You are on localhost. To play with friends on different Wi-Fi networks, open and share your deployed public link (e.g. Render URL).';
+            } else {
+                hint.style.display = 'none';
+            }
+        }
+    };
+
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(url).then(onCopied).catch(() => {
+            window.prompt('Share this link:', url);
+            onCopied();
+        });
+    } else {
+        window.prompt('Share this link:', url);
+        onCopied();
+    }
 }
 
 function updateTimeTravelUI(state) {
     const controls = document.getElementById('timeTravelControls');
     if (!controls) return;
-    if (!state || state.status === 'no-game') {
+    if (!state || state.status === 'no-game' || state.phase === 'LOBBY') {
         controls.style.display = 'none';
         const liveMoveBtn = document.getElementById('liveMoveBtn');
         const moveIndicator = document.getElementById('moveIndicator');
@@ -206,43 +893,46 @@ function updateTimeTravelUI(state) {
     const moveIndicator = document.getElementById('moveIndicator');
 
     if (isViewingHistory) {
-        liveMoveBtn.style.display = 'block';
-        moveIndicator.textContent = `Move ${historyIndex + 1}`;
-        moveIndicator.classList.add('viewing-history');
+        if (liveMoveBtn) liveMoveBtn.style.display = 'block';
+        if (moveIndicator) {
+            moveIndicator.textContent = `Move ${historyIndex + 1}`;
+            moveIndicator.classList.add('viewing-history');
+        }
     } else {
-        liveMoveBtn.style.display = 'none';
-        moveIndicator.textContent = 'Live';
-        moveIndicator.classList.remove('viewing-history');
+        if (liveMoveBtn) liveMoveBtn.style.display = 'none';
+        if (moveIndicator) {
+            moveIndicator.textContent = 'Live';
+            moveIndicator.classList.remove('viewing-history');
+        }
     }
 }
 
 function prevMove() {
-    if (!window.currentGameState && !isViewingHistory) return;
+    if (!window.currentGameState || window.currentGameState.phase === 'LOBBY') return;
     if (isViewingHistory && gameHistory.length > 0) {
         if (historyIndex > 0) {
             historyIndex--;
-            renderGame(gameHistory[historyIndex]);
+            renderGame(gameHistory[historyIndex], { force: true, isHistoryFrame: true });
             updateTimeTravelUI(gameHistory[historyIndex]);
         }
         return;
     }
 
-    fetch(`/api/history?t=${Date.now()}`, { cache: 'no-store' })
+    fetch(`/api/history?${browserParam()}${gameParam()}&t=${Date.now()}`, { cache: 'no-store' })
         .then(response => response.json())
         .then(history => {
             gameHistory = history;
-            if (history.length === 0) return;
+            if (!Array.isArray(history) || history.length === 0) return;
             isViewingHistory = true;
-            cancelCpuTimer();
             historyIndex = history.length - 1;
             if (historyIndex > 0) {
                 historyIndex--;
-                renderGame(gameHistory[historyIndex]);
-                updateTimeTravelUI(gameHistory[historyIndex]);
             }
+            renderGame(gameHistory[historyIndex], { force: true, isHistoryFrame: true });
+            updateTimeTravelUI(gameHistory[historyIndex]);
         })
         .catch(err => {
-            console.error("Error fetching history:", err);
+            console.error('Error fetching history:', err);
         });
 }
 
@@ -250,7 +940,7 @@ function nextMove() {
     if (!isViewingHistory || gameHistory.length === 0) return;
     if (historyIndex < gameHistory.length - 1) {
         historyIndex++;
-        renderGame(gameHistory[historyIndex]);
+        renderGame(gameHistory[historyIndex], { force: true, isHistoryFrame: true });
         updateTimeTravelUI(gameHistory[historyIndex]);
     } else {
         goLive();
@@ -259,107 +949,230 @@ function nextMove() {
 
 function goLive() {
     isViewingHistory = false;
+    lastRenderedMoveCount = null;
+    pollInFlight = false;
     fetchGameState();
 }
 
+function nextPollDelayMs(state) {
+    if (!state || state.phase === 'LOBBY' || state.status === 'no-game' || state.gameOver) {
+        return 900;
+    }
+    return Math.min(500, Math.max(160, Math.round(serverGameSpeed * 400)));
+}
+
+function scheduleNextPoll(state) {
+    if (pollTimerId !== null) {
+        clearTimeout(pollTimerId);
+        pollTimerId = null;
+    }
+    pollTimerId = setTimeout(() => {
+        pollTimerId = null;
+        fetchGameState();
+    }, nextPollDelayMs(state));
+}
+
 function fetchGameState() {
+    if (pollInFlight) return Promise.resolve();
+    pollInFlight = true;
     const gen = stateGeneration;
-    return fetch(`/api/state?t=${Date.now()}`, { cache: 'no-store' })
+    const reqGameId = spectatingGameId || '';
+    const url = `/api/state?${browserParam()}${reqGameId ? '&gameId=' + encodeURIComponent(reqGameId) : ''}&t=${Date.now()}`;
+
+    return fetch(url, { cache: 'no-store' })
         .then(response => response.json())
         .then(data => {
             if (gen !== stateGeneration) return;
-            if (data.status === 'no-game') {
-                resetGameUI();
-                return;
+            setConnectionStatus(true);
+
+            // Auto-switch from spectating into our own newly launched game
+            if (
+                spectatingGameId &&
+                data.lobby &&
+                data.lobby.yourActiveGameId &&
+                data.lobby.yourActiveGameId !== spectatingGameId
+            ) {
+                spectatingGameId = null;
+                pollInFlight = false;
+                return fetchGameState();
             }
 
             window.currentGameState = data;
-            document.getElementById('lobbyModal').style.display = 'none';
+            myPlayerId = data.yourPlayerId || null;
+
+            if (data.status === 'no-game' || data.phase === 'LOBBY') {
+                // If we were spectating a game that ended/disappeared, drop spectate flag
+                if (spectatingGameId) spectatingGameId = null;
+                renderLobbyDashboard(data);
+                return;
+            }
+
+            currentGameId = data.gameId || currentGameId;
+            if (typeof data.gameSpeed === 'number') {
+                serverGameSpeed = clampGameSpeed(data.gameSpeed);
+            }
+            updateHudSpeedUI(data);
+
+            if (lastRenderedPhase !== 'PLAYING' || lastRenderedGameId !== currentGameId) {
+                lastRenderedPhase = 'PLAYING';
+                lastRenderedGameId = currentGameId;
+                lastRenderedLobbyKey = null;
+                lastRenderedMoveCount = null;
+                hasFiredConfetti = false;
+                hasClosedGameOverModal = false;
+            }
+
+            const lobbyModal = document.getElementById('lobbyModal');
+            if (lobbyModal) lobbyModal.style.display = 'none';
+
             if (!isDragging && !isViewingHistory) {
                 renderGame(data);
                 updateTimeTravelUI(data);
             } else if (isViewingHistory) {
                 updateTimeTravelUI(data);
             }
-            syncCpuScheduler(data);
         })
         .catch(err => {
             if (gen !== stateGeneration) return;
-            console.error("Failed to fetch state:", err);
-            document.getElementById('gameMessage').textContent = "Disconnected from server.";
+            console.error('Failed to fetch state:', err);
+            setConnectionStatus(false);
+            const msg = document.getElementById('gameMessage');
+            if (msg) msg.textContent = 'Reconnecting to server...';
+        })
+        .finally(() => {
+            pollInFlight = false;
+            scheduleNextPoll(window.currentGameState);
         });
 }
 
-function startGame() {
-    stateGeneration++;
-    cancelCpuTimer({ invalidateInFlight: true });
-    isViewingHistory = false;
-    gameHistory = [];
-    historyIndex = 0;
-    lastMoveCount = -1;
-    hasFiredConfetti = false;
-    hasClosedGameOverModal = false;
-    const playerName = document.getElementById('playerNameInput').value || 'Player 1';
-    const cpuCount = document.getElementById('cpuCountInput').value || 2;
-    fetch(`/api/start?playername=${encodeURIComponent(playerName)}&cpucount=${encodeURIComponent(cpuCount)}&${clientQueryParams()}`, { method: 'POST', cache: 'no-store' })
-        .then(() => fetchGameState());
-}
-
 function playAgain(keepLevels = false) {
-    document.getElementById('gameOverModal').style.display = 'none';
+    const gameOverModal = document.getElementById('gameOverModal');
+    if (gameOverModal) gameOverModal.style.display = 'none';
     stateGeneration++;
-    cancelCpuTimer({ invalidateInFlight: true });
     isViewingHistory = false;
     gameHistory = [];
     historyIndex = 0;
     lastMoveCount = -1;
+    lastRenderedMoveCount = null;
     hasFiredConfetti = false;
     hasClosedGameOverModal = false;
-    const state = window.currentGameState;
-    if (state && state.players) {
-        const human = state.players.find(p => p.id === MY_PLAYER_ID);
-        const cpus = state.players.filter(p => p.id !== MY_PLAYER_ID);
-        const playerName = human ? human.name : (document.getElementById('playerNameInput').value || 'Player 1');
-        const cpuCount = cpus.length || (document.getElementById('cpuCountInput').value || 2);
-        const cpuLevels = keepLevels ? cpus.map(c => c.kLevel).filter(Boolean).join(',') : '';
-        document.getElementById('playerNameInput').value = playerName;
-        selectCpuCount(cpuCount);
-        let url = `/api/start?playername=${encodeURIComponent(playerName)}&cpucount=${encodeURIComponent(cpuCount)}&${clientQueryParams()}`;
-        if (keepLevels && cpuLevels) {
-            url += `&cpulevels=${encodeURIComponent(cpuLevels)}`;
-        }
-        fetch(url, { method: 'POST', cache: 'no-store' })
-            .then(() => fetchGameState());
-    } else {
-        startGame();
-    }
-}
 
-function quitGame() {
-    stateGeneration++;
-    cancelCpuTimer({ invalidateInFlight: true });
-    resetGameUI();
-    fetch('/api/quit', { method: 'POST', cache: 'no-store' })
-        .then(() => fetchGameState())
+    fetch(`/api/rematch?keepLevels=${keepLevels ? 'true' : 'false'}&${browserParam()}${gameParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(r => r.json())
+        .then(res => {
+            if (res && res.rematchOfferCreated) {
+                spectatingGameId = null;
+                currentGameId = null;
+                lastRenderedPhase = null;
+                lastRenderedLobbyKey = null;
+                setOfferFeedback('Rematch offer posted for your group!', true);
+            } else if (res && res.gameStarted) {
+                spectatingGameId = null;
+            }
+            pollInFlight = false;
+            return fetchGameState();
+        })
         .catch(() => {
+            pollInFlight = false;
             fetchGameState();
         });
 }
 
-let lastMoveCount = -1;
+function quitGame() {
+    const state = window.currentGameState;
+    if (state && state.isSpectator) {
+        exitSpectatorMode();
+        return;
+    }
+    if (state && state.phase === 'PLAYING' && !state.gameOver && state.humanCount > 1) {
+        if (!confirm('Return all players in this game back to the lobby?')) {
+            return;
+        }
+    }
+    stateGeneration++;
+    spectatingGameId = null;
+    lastRenderedPhase = null;
+    lastRenderedLobbyKey = null;
+    fetch(`/api/game/leave?${browserParam()}${gameParam()}`, { method: 'POST', cache: 'no-store' })
+        .then(() => {
+            currentGameId = null;
+            pollInFlight = false;
+            return fetchGameState();
+        })
+        .catch(() => {
+            pollInFlight = false;
+            fetchGameState();
+        });
+}
 
-function renderGame(state) {
-    if (state.moveCount !== lastMoveCount) {
+function renderGame(state, options = {}) {
+    const force = Boolean(options.force);
+    const isHistoryFrame = Boolean(options.isHistoryFrame);
+    const effectKey = JSON.stringify(state.effectState || null);
+
+    // Update spectator banner
+    const spectatorBanner = document.getElementById('spectatorBanner');
+    const spectatorBannerText = document.getElementById('spectatorBannerText');
+    if (spectatorBanner) {
+        const showSpec = Boolean(state.isSpectator && !isHistoryFrame);
+        spectatorBanner.style.display = showSpec ? 'flex' : 'none';
+        if (showSpec && spectatorBannerText) {
+            const humans = (state.players || []).filter(p => p.isPc).map(p => p.name).join(', ');
+            spectatorBannerText.textContent = humans ? `Watching ${humans} live.` : 'Watching live game.';
+        }
+    }
+
+    // Update waiting banner for another player's active card ability
+    const cpuActionBanner = document.getElementById('cpuActionBanner');
+    if (cpuActionBanner) {
+        if (!state.gameOver && !isHistoryFrame && state.effectState && state.effectState.player !== myPlayerId) {
+            const owner = (state.players || []).find(p => p.id === state.effectState.player);
+            const ownerName = owner ? owner.name : 'Another player';
+            cpuActionBanner.textContent = `Waiting for ${ownerName} to resolve ${state.effectState.type}...`;
+            cpuActionBanner.style.display = 'block';
+        } else {
+            cpuActionBanner.style.display = 'none';
+            cpuActionBanner.textContent = '';
+        }
+    }
+
+    // Flicker-free check
+    if (
+        !force &&
+        state.moveCount === lastRenderedMoveCount &&
+        Boolean(state.gameOver) === lastRenderedGameOver &&
+        myPlayerId === lastRenderedPlayerId &&
+        effectKey === lastRenderedEffectKey
+    ) {
+        return;
+    }
+
+    lastRenderedMoveCount = state.moveCount;
+    lastRenderedGameOver = Boolean(state.gameOver);
+    lastRenderedPlayerId = myPlayerId;
+    lastRenderedEffectKey = effectKey;
+
+    if (!isHistoryFrame && state.moveCount !== lastMoveCount) {
         lastMoveCount = state.moveCount;
         if (state.gameMessage) {
-            if (state.gameMessage.includes(" drew a card.")) {
-                triggerDrawAnimation(state.gameMessage.split(" drew")[0]);
-            } else if (state.gameMessage.includes(" played ")) {
-                triggerPlayAnimation(state.gameMessage.split(" played ")[0]);
-            } else if (state.gameMessage.includes(" discarded ")) {
-                triggerDiscardAnimation(state.gameMessage.split(" discarded ")[0]);
-            } else if (state.gameMessage.includes(" ruined ") || state.gameMessage.includes(" stole ") || state.gameMessage.includes(" took ") || state.gameMessage.includes(" used ") || state.gameMessage.includes(" returned a discard to hand") || state.gameMessage.includes(" returned discards to stack")) {
-                let actionPlayer = state.players.find(p => state.gameMessage.startsWith(p.name));
+            if (state.gameMessage.includes(' drew a card.')) {
+                triggerDrawAnimation(state.gameMessage.split(' drew')[0]);
+            } else if (state.gameMessage.includes(' played ')) {
+                triggerPlayAnimation(state.gameMessage.split(' played ')[0]);
+            } else if (state.gameMessage.includes(' discarded ')) {
+                triggerDiscardAnimation(state.gameMessage.split(' discarded ')[0]);
+            } else if (
+                state.gameMessage.includes(' ruined ') ||
+                state.gameMessage.includes(' stole ') ||
+                state.gameMessage.includes(' took ') ||
+                state.gameMessage.includes(' used ') ||
+                state.gameMessage.includes(' returned a discard to hand') ||
+                state.gameMessage.includes(' returned discards to stack')
+            ) {
+                const actionPlayer = (state.players || []).find(p => state.gameMessage.startsWith(p.name));
                 if (actionPlayer) {
                     triggerDiscardAnimation(actionPlayer.name);
                     triggerEffectAnimation(actionPlayer.name, state.gameMessage);
@@ -367,26 +1180,31 @@ function renderGame(state) {
             }
         }
     }
-    document.getElementById('gameMessage').textContent = state.gameMessage || "Playing Ace's!";
-    document.getElementById('drawPileCount').textContent = state.drawPileSize || 0;
+
+    const msgEl = document.getElementById('gameMessage');
+    if (msgEl) msgEl.textContent = state.gameMessage || "Playing Ace's!";
+    const countEl = document.getElementById('drawPileCount');
+    if (countEl) countEl.textContent = state.drawPileSize || 0;
 
     const bottomContainer = document.getElementById('bottomCardContainer');
     const bottomImg = document.getElementById('bottomCardImg');
-    if (state.bottomCard && state.drawPileSize > 0) {
-        bottomImg.src = getCardImagePath(state.bottomCard.suit, state.bottomCard.rank);
-        bottomContainer.style.display = 'block';
-    } else {
-        bottomContainer.style.display = 'none';
+    if (bottomContainer && bottomImg) {
+        if (state.bottomCard && state.drawPileSize > 0) {
+            bottomImg.src = getCardImagePath(state.bottomCard.suit, state.bottomCard.rank);
+            bottomContainer.style.display = 'block';
+        } else {
+            bottomContainer.style.display = 'none';
+        }
     }
 
-    if (state.gameOver) {
+    if (state.gameOver && !isHistoryFrame) {
         if (!hasClosedGameOverModal) {
             document.getElementById('gameOverModal').style.display = 'flex';
         }
-        document.getElementById('victoryWinnerName').textContent = state.gameMessage.replace(' Wins!', '');
+        const winnerName = (state.gameMessage || '').replace(' Wins!', '');
+        document.getElementById('victoryWinnerName').textContent = winnerName;
         let winningAceSrc = '/images/cards/ace_of_spades.png';
-        const winnerName = state.gameMessage.replace(' Wins!', '');
-        const winner = state.players.find(p => p.name === winnerName);
+        const winner = (state.players || []).find(p => p.name === winnerName);
         if (winner && winner.topStack) {
             winningAceSrc = getCardImagePath(winner.topStack.suit, winner.topStack.rank);
         }
@@ -399,20 +1217,27 @@ function renderGame(state) {
             setTimeout(createConfetti, 1500);
             setTimeout(createConfetti, 3000);
         }
-    } else {
+    } else if (!state.gameOver) {
         hasFiredConfetti = false;
         hasClosedGameOverModal = false;
+        const gameOverModal = document.getElementById('gameOverModal');
+        if (gameOverModal) gameOverModal.style.display = 'none';
     }
 
-    if (state.effectState && state.effectState.player === MY_PLAYER_ID && !state.gameOver && !isViewingHistory) {
+    if (state.effectState && myPlayerId && state.effectState.player === myPlayerId && !state.gameOver && !isViewingHistory && !isHistoryFrame) {
         renderEffectModal(state);
         document.getElementById('effectModal').style.display = 'flex';
     } else {
         document.getElementById('effectModal').style.display = 'none';
     }
 
-    const currentPlayer = state.players[state.currentPlayerIndex];
-    document.getElementById('turnIndicator').textContent = currentPlayer ? currentPlayer.name : 'Unknown';
+    const players = Array.isArray(state.players) ? state.players : [];
+    const currentPlayer = players[state.currentPlayerIndex];
+    const me = myPlayerId ? players.find(p => p.id === myPlayerId) : null;
+    const isMyTurn = Boolean(currentPlayer && myPlayerId && currentPlayer.id === myPlayerId);
+
+    const turnInd = document.getElementById('turnIndicator');
+    if (turnInd) turnInd.textContent = currentPlayer ? currentPlayer.name : 'Unknown';
 
     const isCCW = state.turnDir === -1;
     const turnDirBadge = document.getElementById('turnDirBadge');
@@ -430,29 +1255,38 @@ function renderGame(state) {
         tableTurnRing.className = `table-turn-ring ${isCCW ? 'ccw' : 'cw'}`;
     }
 
+    const deckPile = document.getElementById('deckPile');
+    if (deckPile) {
+        const mustDraw = Boolean(isMyTurn && me && !me.hasDrawn && !state.effectState && !state.gameOver && !isViewingHistory && !isHistoryFrame);
+        deckPile.classList.toggle('must-draw', mustDraw);
+    }
+
     const skipBtn = document.getElementById('skipButton');
     if (skipBtn) {
-        if (currentPlayer && currentPlayer.id === MY_PLAYER_ID && !state.gameOver && !isViewingHistory) {
-            skipBtn.style.display = 'block';
-        } else {
-            skipBtn.style.display = 'none';
-        }
+        const canEndTurn = Boolean(isMyTurn && me && me.hasDrawn && !state.effectState && !state.gameOver && !isViewingHistory && !isHistoryFrame);
+        skipBtn.style.display = canEndTurn ? 'block' : 'none';
     }
 
     const opponentsContainer = document.getElementById('opponentsContainer');
-    opponentsContainer.innerHTML = '';
     const humanHandContainer = document.getElementById('humanHandContainer');
+    opponentsContainer.innerHTML = '';
     humanHandContainer.innerHTML = '';
 
-    const totalPlayers = state.players.length;
+    const totalPlayers = players.length;
     const pokerTable = document.getElementById('poker-table');
     if (pokerTable) {
         pokerTable.dataset.players = String(totalPlayers);
+        pokerTable.dataset.manyPlayers = totalPlayers >= 7 ? 'true' : 'false';
     }
 
-    state.players.forEach((player, idx) => {
-        const pos = getSeatPosition(idx, totalPlayers);
+    const myIdx = myPlayerId ? players.findIndex(p => p.id === myPlayerId) : -1;
+    const seatOffset = myIdx >= 0 ? myIdx : 0;
+
+    players.forEach((player, idx) => {
+        const visualIdx = (idx - seatOffset + totalPlayers) % totalPlayers;
+        const pos = getSeatPosition(visualIdx, totalPlayers);
         const isActive = idx === state.currentPlayerIndex;
+        const isMe = Boolean(myPlayerId && player.id === myPlayerId);
 
         const seatDiv = document.createElement('div');
         seatDiv.id = 'playerSeat-' + player.id;
@@ -475,9 +1309,9 @@ function renderGame(state) {
         const stackDiv = document.createElement('div');
         stackDiv.className = 'card-slot stack stack-slot cascading-stack deck-3d';
 
-        if (player.id === MY_PLAYER_ID) {
+        if (isMe) {
             stackDiv.ondragover = (e) => {
-                if (isViewingHistory) return;
+                if (isViewingHistory || isHistoryFrame || !isMyTurn || !player.hasDrawn || state.effectState) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'move';
                 stackDiv.classList.add('drop-active-gold');
@@ -489,7 +1323,7 @@ function renderGame(state) {
                 e.preventDefault();
                 stackDiv.classList.remove('drop-active-gold');
                 const cardIndex = e.dataTransfer.getData('text/plain');
-                if (cardIndex) {
+                if (cardIndex !== '') {
                     playCard(cardIndex);
                 }
             };
@@ -524,9 +1358,9 @@ function renderGame(state) {
         const discardDiv = document.createElement('div');
         discardDiv.className = 'card-slot stack discard-slot deck-3d';
 
-        if (player.id === MY_PLAYER_ID) {
+        if (isMe) {
             discardDiv.ondragover = (e) => {
-                if (isViewingHistory) return;
+                if (isViewingHistory || isHistoryFrame || !isMyTurn || !player.hasDrawn || state.effectState) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'move';
                 discardDiv.classList.add('drop-active-orange');
@@ -538,7 +1372,7 @@ function renderGame(state) {
                 e.preventDefault();
                 discardDiv.classList.remove('drop-active-orange');
                 const cardIndex = e.dataTransfer.getData('text/plain');
-                if (cardIndex) {
+                if (cardIndex !== '') {
                     discardCard(cardIndex);
                 }
             };
@@ -560,7 +1394,7 @@ function renderGame(state) {
         seatDiv.appendChild(seatHeader);
         seatDiv.appendChild(stackArea);
 
-        if (player.id !== MY_PLAYER_ID && player.handSize > 0) {
+        if (!isMe && player.handSize > 0) {
             const visualHandSize = player.handSize;
             const handDiv = document.createElement('div');
             handDiv.className = 'cpu-hand';
@@ -575,39 +1409,37 @@ function renderGame(state) {
             seatDiv.appendChild(handDiv);
         }
 
-        if (player.id === MY_PLAYER_ID) {
-            // Render human hand wrapped in .card-container for crisp borders and gold-orange hover glow
-            if (player.hand) {
-                player.hand.forEach((card, cardIndex) => {
-                    const cardDiv = document.createElement('div');
-                    cardDiv.className = 'card-wrapper hand-card';
-                    cardDiv.style.cssText = `--i:${cardIndex}; --total:${player.hand.length}`;
+        if (isMe && Array.isArray(player.hand)) {
+            player.hand.forEach((card, cardIndex) => {
+                const cardDiv = document.createElement('div');
+                cardDiv.className = 'card-wrapper hand-card';
+                cardDiv.style.cssText = `--i:${cardIndex}; --total:${player.hand.length}`;
 
-                    const innerContainer = document.createElement('div');
-                    innerContainer.className = 'card-container';
+                const innerContainer = document.createElement('div');
+                innerContainer.className = 'card-container';
 
-                    const img = document.createElement('img');
-                    img.src = getCardImagePath(card.suit, card.rank);
-                    img.className = 'card-img';
-                    img.draggable = false;
+                const img = document.createElement('img');
+                img.src = getCardImagePath(card.suit, card.rank);
+                img.className = 'card-img';
+                img.draggable = false;
 
-                    innerContainer.appendChild(img);
-                    cardDiv.appendChild(innerContainer);
+                innerContainer.appendChild(img);
+                cardDiv.appendChild(innerContainer);
 
-                    cardDiv.draggable = !isViewingHistory;
-                    cardDiv.ondragstart = (e) => {
-                        e.dataTransfer.setData('text/plain', cardIndex);
-                        e.dataTransfer.effectAllowed = 'move';
-                        isDragging = true;
-                    };
-                    cardDiv.ondragend = () => {
-                        isDragging = false;
-                        fetchGameState();
-                    };
+                cardDiv.draggable = !isViewingHistory && !isHistoryFrame;
+                cardDiv.ondragstart = (e) => {
+                    e.dataTransfer.setData('text/plain', cardIndex);
+                    e.dataTransfer.effectAllowed = 'move';
+                    isDragging = true;
+                };
+                cardDiv.ondragend = () => {
+                    isDragging = false;
+                    lastRenderedMoveCount = null;
+                    fetchGameState();
+                };
 
-                    humanHandContainer.appendChild(cardDiv);
-                });
-            }
+                humanHandContainer.appendChild(cardDiv);
+            });
         }
 
         opponentsContainer.appendChild(seatDiv);
@@ -615,17 +1447,21 @@ function renderGame(state) {
 }
 
 function drawCard() {
-    if (isViewingHistory) return;
-    fetch(`/api/draw?player=${MY_PLAYER_ID}&${clientQueryParams()}`, { method: 'POST' })
-        .then(() => fetchGameState());
+    if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    fetch(`/api/draw?player=${encodeURIComponent(myPlayerId)}&${browserParam()}${gameParam()}`, { method: 'POST', cache: 'no-store' })
+        .then(() => {
+            lastRenderedMoveCount = null;
+            pollInFlight = false;
+            return fetchGameState();
+        });
 }
 
 function playCard(cardIndex) {
-    if (isViewingHistory) return;
+    if (isViewingHistory || !myPlayerId || !currentGameId) return;
 
     const state = window.currentGameState;
-    if (state) {
-        const me = state.players.find(p => p.id === MY_PLAYER_ID);
+    if (state && Array.isArray(state.players)) {
+        const me = state.players.find(p => p.id === myPlayerId);
         if (me && me.hand && me.hand[cardIndex]) {
             const card = me.hand[cardIndex];
             if (card.rank === 'JOKER') {
@@ -635,14 +1471,30 @@ function playCard(cardIndex) {
         }
     }
 
-    fetch(`/api/play?player=${MY_PLAYER_ID}&cardidx=${cardIndex}&${clientQueryParams()}`, { method: 'POST' })
-        .then(() => fetchGameState());
+    fetch(`/api/play?player=${encodeURIComponent(myPlayerId)}&cardidx=${encodeURIComponent(cardIndex)}&${browserParam()}${gameParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(() => {
+            lastRenderedMoveCount = null;
+            pollInFlight = false;
+            return fetchGameState();
+        });
 }
 
 function playJoker(cardIndex, jokerVal) {
-    document.getElementById('jokerModal').style.display = 'none';
-    fetch(`/api/play?player=${MY_PLAYER_ID}&cardidx=${cardIndex}&jokerval=${jokerVal}&${clientQueryParams()}`, { method: 'POST' })
-        .then(() => fetchGameState());
+    const modal = document.getElementById('jokerModal');
+    if (modal) modal.style.display = 'none';
+    if (!myPlayerId || !currentGameId) return;
+    fetch(`/api/play?player=${encodeURIComponent(myPlayerId)}&cardidx=${encodeURIComponent(cardIndex)}&jokerval=${encodeURIComponent(jokerVal)}&${browserParam()}${gameParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(() => {
+            lastRenderedMoveCount = null;
+            pollInFlight = false;
+            return fetchGameState();
+        });
 }
 
 function showJokerModal(cardIndex) {
@@ -663,7 +1515,8 @@ function showJokerModal(cardIndex) {
     }
 
     const state = window.currentGameState;
-    const me = state.players.find(p => p.id === MY_PLAYER_ID);
+    const me = state && Array.isArray(state.players) ? state.players.find(p => p.id === myPlayerId) : null;
+    if (!me) return;
     const topCard = me.stack && me.stack.length > 0 ? me.stack[0] : null;
 
     const allRanks = ['THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE', 'TEN', 'JACK', 'QUEEN'];
@@ -706,215 +1559,63 @@ function showJokerModal(cardIndex) {
 }
 
 function discardCard(cardIndex) {
-    if (isViewingHistory) return;
-    fetch(`/api/discard?player=${MY_PLAYER_ID}&cardidx=${cardIndex}&${clientQueryParams()}`, { method: 'POST' })
-        .then(() => fetchGameState());
+    if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    fetch(`/api/discard?player=${encodeURIComponent(myPlayerId)}&cardidx=${encodeURIComponent(cardIndex)}&${browserParam()}${gameParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(() => {
+            lastRenderedMoveCount = null;
+            pollInFlight = false;
+            return fetchGameState();
+        });
 }
 
 function skipTurn() {
-    if (isViewingHistory) return;
-    fetch(`/api/skip?player=${MY_PLAYER_ID}&${clientQueryParams()}`, { method: 'POST' })
-        .then(() => fetchGameState());
+    if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    fetch(`/api/skip?player=${encodeURIComponent(myPlayerId)}&${browserParam()}${gameParam()}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(() => {
+            lastRenderedMoveCount = null;
+            pollInFlight = false;
+            return fetchGameState();
+        });
 }
 
 function returnToHome() {
-    document.getElementById('gameOverModal').style.display = 'none';
+    const gameOverModal = document.getElementById('gameOverModal');
+    if (gameOverModal) gameOverModal.style.display = 'none';
     quitGame();
 }
 
 function closeGameOverModal() {
     hasClosedGameOverModal = true;
-    document.getElementById('gameOverModal').style.display = 'none';
-}
-
-// Speed configuration & event-driven single-flight CPU scheduler
-const CLIENT_ID = (typeof crypto !== 'undefined' && crypto.randomUUID)
-    ? crypto.randomUUID()
-    : ('c-' + Date.now() + '-' + Math.random().toString(36).slice(2));
-
-const DEFAULT_GAME_SPEED = 1.0;
-const MIN_GAME_SPEED = 0.1;
-const MAX_GAME_SPEED = 10.0;
-
-function clampGameSpeed(val) {
-    const num = parseFloat(val);
-    if (!Number.isFinite(num)) return DEFAULT_GAME_SPEED;
-    return Math.min(MAX_GAME_SPEED, Math.max(MIN_GAME_SPEED, num));
-}
-
-function getGameSpeedSeconds() {
-    const raw = localStorage.getItem('gameSpeed');
-    if (raw === null || raw.trim() === '') return DEFAULT_GAME_SPEED;
-    return clampGameSpeed(raw);
-}
-
-function clientQueryParams() {
-    return `client=${encodeURIComponent(CLIENT_ID)}&speed=${encodeURIComponent(getGameSpeedSeconds())}`;
-}
-
-function syncActiveClientWithServer() {
-    return fetch('/api/sync-client?' + clientQueryParams(), { method: 'POST', cache: 'no-store' }).catch(() => {});
-}
-
-let cpuTimerId = null;
-let cpuStepInFlight = false;
-let cpuStepToken = 0;
-let cpuWaitStartedAt = null;
-let lastScheduledMoveCount = null;
-
-function isCpuTurn(state) {
-    if (!state || state.status === 'no-game' || state.gameOver) return false;
-    if (!Array.isArray(state.players)) return false;
-    const currentPlayer = state.players[state.currentPlayerIndex];
-    if (!currentPlayer || currentPlayer.isPc) return false;
-    if (state.effectState && state.effectState.player === MY_PLAYER_ID) return false;
-    return true;
-}
-
-function cancelCpuTimer({ invalidateInFlight = false } = {}) {
-    if (cpuTimerId !== null) {
-        clearTimeout(cpuTimerId);
-        cpuTimerId = null;
-    }
-    cpuWaitStartedAt = null;
-    if (invalidateInFlight) {
-        cpuStepToken++;
-        cpuStepInFlight = false;
-        lastScheduledMoveCount = null;
-    }
-}
-
-function scheduleCpuStepAfter(delayMs) {
-    if (cpuTimerId !== null) {
-        clearTimeout(cpuTimerId);
-        cpuTimerId = null;
-    }
-    const token = cpuStepToken;
-    const gen = stateGeneration;
-    cpuTimerId = setTimeout(() => {
-        cpuTimerId = null;
-        cpuWaitStartedAt = null;
-        if (
-            token !== cpuStepToken ||
-            gen !== stateGeneration ||
-            isViewingHistory ||
-            !isCpuTurn(window.currentGameState) ||
-            cpuStepInFlight
-        ) {
-            return;
-        }
-        const expectedMove = window.currentGameState.moveCount;
-        let throttledDelayMs = null;
-        let inactiveClient = false;
-        cpuStepInFlight = true;
-        fetch(`/api/cpu-turn?expectedmove=${encodeURIComponent(expectedMove)}&${clientQueryParams()}`, { method: 'POST', cache: 'no-store' })
-            .then(r => r.json())
-            .then(res => {
-                if (token !== cpuStepToken || gen !== stateGeneration) return;
-                if (res && res.status === 'throttled') {
-                    throttledDelayMs = Math.max(30, Number(res.remainingMs) || 50);
-                    return;
-                }
-                if (res && res.status === 'ignored' && res.reason === 'inactive-client') {
-                    inactiveClient = true;
-                    return;
-                }
-                return fetchGameState();
-            })
-            .catch(() => {
-                if (token !== cpuStepToken || gen !== stateGeneration) return;
-                return fetchGameState();
-            })
-            .finally(() => {
-                if (token === cpuStepToken) {
-                    cpuStepInFlight = false;
-                }
-                if (
-                    token === cpuStepToken &&
-                    gen === stateGeneration &&
-                    !isViewingHistory &&
-                    !inactiveClient &&
-                    isCpuTurn(window.currentGameState)
-                ) {
-                    if (throttledDelayMs !== null) {
-                        scheduleCpuStepAfter(throttledDelayMs);
-                    } else {
-                        syncCpuScheduler(window.currentGameState);
-                    }
-                }
-            });
-    }, Math.max(0, delayMs));
-}
-
-function syncCpuScheduler(state) {
-    if (isViewingHistory || !isCpuTurn(state)) {
-        cancelCpuTimer();
-        lastScheduledMoveCount = null;
-        return;
-    }
-    if (cpuStepInFlight) {
-        return;
-    }
-    if (cpuTimerId !== null && lastScheduledMoveCount === state.moveCount) {
-        return;
-    }
-    lastScheduledMoveCount = state.moveCount;
-    cpuWaitStartedAt = performance.now();
-    scheduleCpuStepAfter(getGameSpeedSeconds() * 1000);
-}
-
-function updateGameSpeed(val) {
-    const clamped = clampGameSpeed(val);
-    localStorage.setItem('gameSpeed', String(clamped));
-    const slider = document.getElementById('gameSpeedSlider');
-    if (slider) slider.value = String(clamped);
-    const label = document.getElementById('gameSpeedValue');
-    if (label) label.textContent = clamped.toFixed(1) + 's';
-
-    if (!document.hidden) {
-        syncActiveClientWithServer();
-    }
-
-    if (
-        cpuTimerId !== null &&
-        cpuWaitStartedAt !== null &&
-        !cpuStepInFlight &&
-        !isViewingHistory &&
-        isCpuTurn(window.currentGameState)
-    ) {
-        const elapsedMs = performance.now() - cpuWaitStartedAt;
-        const remainingMs = Math.max(0, clamped * 1000 - elapsedMs);
-        scheduleCpuStepAfter(remainingMs);
-    }
+    const gameOverModal = document.getElementById('gameOverModal');
+    if (gameOverModal) gameOverModal.style.display = 'none';
 }
 
 document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
-        syncActiveClientWithServer().finally(() => fetchGameState());
+        pollInFlight = false;
+        fetchGameState();
     }
 });
 
-(function() {
-    const raw = localStorage.getItem('gameSpeed');
-    const speed = getGameSpeedSeconds();
-    if (raw !== null && raw !== String(speed)) {
-        localStorage.setItem('gameSpeed', String(speed));
+// Pre-populate saved name and start polling
+(function init() {
+    const savedName = localStorage.getItem('aces_player_name');
+    const nameInput = document.getElementById('playerNameInput');
+    if (savedName && nameInput && !nameInput.value) {
+        nameInput.value = savedName;
     }
-    const slider = document.getElementById('gameSpeedSlider');
-    const label = document.getElementById('gameSpeedValue');
-    if (slider) slider.value = String(speed);
-    if (label) label.textContent = speed.toFixed(1) + 's';
+    updateOfferBuilderUI(null);
+    fetchGameState();
 })();
 
-// Initial fetch
-if (!document.hidden) {
-    syncActiveClientWithServer().finally(() => fetchGameState());
-} else {
-    fetchGameState();
-}
-
 function getOpponents(state) {
-    return state.players.filter(p => p.id !== MY_PLAYER_ID);
+    return (state.players || []).filter(p => p.id !== myPlayerId);
 }
 
 let queenSelectionState = {
@@ -1054,21 +1755,26 @@ function renderQueenModalContent(state) {
 }
 
 function resolveEffect(payload) {
+    if (!myPlayerId || !currentGameId) return;
     document.getElementById('effectModal').style.display = 'none';
     queenSelectionState.moveCount = null;
     queenSelectionState.step = 'pick';
     queenSelectionState.keepIndices = [];
     queenSelectionState.putBackIndices = [];
-    fetch(`/api/resolve-effect?${clientQueryParams()}`, {
+    fetch(`/api/resolve-effect?${browserParam()}${gameParam()}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ player: MY_PLAYER_ID, ...payload })
-    }).then(() => fetchGameState());
+        body: JSON.stringify({ player: myPlayerId, browserId: MY_BROWSER_ID, gameId: currentGameId, ...payload })
+    }).then(() => {
+        lastRenderedMoveCount = null;
+        pollInFlight = false;
+        return fetchGameState();
+    });
 }
 
 function topFourInOrder(stack) {
     if (!stack || stack.length < 4) return false;
-    let nonJokers = [];
+    const nonJokers = [];
     const rankMap = {'ACE':0, 'TWO':1, 'THREE':2, 'FOUR':3, 'FIVE':4, 'SIX':5, 'SEVEN':6, 'EIGHT':7, 'NINE':8, 'TEN':9, 'JACK':10, 'QUEEN':11, 'KING':12};
     for (let i = 0; i < 4; i++) {
         if (stack[i].rank !== 'JOKER') {
@@ -1078,11 +1784,11 @@ function topFourInOrder(stack) {
     if (nonJokers.length < 2) return true;
     let isUp = true;
     let isDown = true;
-    let firstNj = nonJokers[0];
+    const firstNj = nonJokers[0];
     for (let k = 1; k < nonJokers.length; k++) {
-        let nj = nonJokers[k];
-        let diffIdx = nj.i - firstNj.i;
-        let diffOrd = firstNj.ord - nj.ord;
+        const nj = nonJokers[k];
+        const diffIdx = nj.i - firstNj.i;
+        const diffOrd = firstNj.ord - nj.ord;
         if (((diffOrd % 13) + 13) % 13 !== diffIdx % 13) isUp = false;
         if (((diffOrd % 13) + 13) % 13 !== ((-diffIdx % 13) + 13) % 13) isDown = false;
     }
@@ -1093,13 +1799,14 @@ function renderEffectModal(state) {
     const effect = state.effectState;
     const content = document.getElementById('effectModalContent');
     const opps = getOpponents(state);
+    const me = (state.players || []).find(p => p.id === myPlayerId);
 
     let html = `<div class="effect-badge">Card Ability</div>`;
     html += `<h2 class="effect-title">${escapeHtml(effect.type)}</h2>`;
 
     if (effect.type === 'SEVEN') {
         window.sevenCardIdx = undefined;
-        const myHand = state.players.find(p => p.id === MY_PLAYER_ID).hand || [];
+        const myHand = (me && me.hand) || [];
         html += `<p class="effect-subtitle">Select a card from your hand (no Ace or Joker) to place on an opponent's stack.</p>`;
         html += `<div class="effect-cards-grid">`;
         myHand.forEach((c, idx) => {
@@ -1114,7 +1821,7 @@ function renderEffectModal(state) {
         html += `<p class="field-label" style="text-align:center;">Choose Target Opponent</p>`;
         html += `<div class="effect-cards-grid" style="margin-top:0.5rem;">`;
         opps.forEach(opp => {
-            html += `<button type="button" onclick="if(window.sevenCardIdx!==undefined) resolveEffect({targetId: '${opp.id}', cardIdx: window.sevenCardIdx})" class="btn-accent">${escapeHtml(opp.name)}</button>`;
+            html += `<button type="button" onclick="if(window.sevenCardIdx!==undefined) resolveEffect({targetId: '${escapeHtml(opp.id)}', cardIdx: window.sevenCardIdx})" class="btn-accent">${escapeHtml(opp.name)}</button>`;
         });
         html += `</div>`;
     }
@@ -1128,9 +1835,9 @@ function renderEffectModal(state) {
             html += `<div class="effect-target-row">
                 <span class="effect-target-name">${escapeHtml(opp.name)}</span>
                 <div class="effect-target-actions">
-                    <button type="button" class="btn-cool" ${handDisabled} onclick="resolveEffect({targetId: '${opp.id}', choice: 'HAND'})">Hand</button>
-                    <button type="button" class="btn-accent" ${stackDisabled} onclick="resolveEffect({targetId: '${opp.id}', choice: 'STACK'})">Stack</button>
-                    <button type="button" class="btn-cool" ${discardDisabled} onclick="resolveEffect({targetId: '${opp.id}', choice: 'DISCARD'})">Discard</button>
+                    <button type="button" class="btn-cool" ${handDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'HAND'})">Hand</button>
+                    <button type="button" class="btn-accent" ${stackDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'STACK'})">Stack</button>
+                    <button type="button" class="btn-cool" ${discardDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'DISCARD'})">Discard</button>
                 </div>
             </div>`;
         });
@@ -1144,7 +1851,7 @@ function renderEffectModal(state) {
             html += `<div class="effect-target-row">
                 <span class="effect-target-name">${escapeHtml(opp.name)}</span>
                 <div class="effect-target-actions">
-                    <button type="button" class="btn-accent" ${stackDisabled} onclick="resolveEffect({targetId: '${opp.id}', choice: 'STACK'})">Take 3 from Stack</button>
+                    <button type="button" class="btn-accent" ${stackDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'STACK'})">Take 3 from Stack</button>
                 </div>
             </div>`;
         });
@@ -1162,14 +1869,14 @@ function renderEffectModal(state) {
     }
     else if (effect.type === 'JOKER') {
         html += `<p class="effect-subtitle">Select <strong>1 card</strong> to return to your hand, or <strong>2 cards</strong> to move to your stack.</p>`;
-        const myDiscard = state.players.find(p => p.id === MY_PLAYER_ID).discardPile || [];
+        const myDiscard = (me && me.discardPile) || [];
         html += `<div class="effect-cards-grid">`;
         myDiscard.forEach((c, idx) => {
             html += `<img src="${getCardImagePath(c.suit, c.rank)}" class="effect-card-choice joker-card" data-idx="${idx}" onclick="this.classList.toggle('selected');" />`;
         });
         html += `</div>`;
         html += `<button type="button" class="btn-accent" onclick="
-            const selected = Array.from(document.querySelectorAll('.joker-card.selected')).map(el=>parseInt(el.dataset.idx));
+            const selected = Array.from(document.querySelectorAll('.joker-card.selected')).map(el=>parseInt(el.dataset.idx, 10));
             if(selected.length === 1) resolveEffect({choice: 'HAND', cardIdx1: selected[0]});
             else if(selected.length > 0) resolveEffect({choice: 'STACK', cardIdx1: selected[0], cardIdx2: selected[1]});
         ">Confirm Selection</button>`;
@@ -1179,11 +1886,11 @@ function renderEffectModal(state) {
 }
 
 function createConfetti() {
-    var container = document.getElementById('confettiContainer');
+    const container = document.getElementById('confettiContainer');
     if (!container) return;
-    var colors = ['#ffd166', '#fbbf24', '#f59e0b', '#f97316', '#ea580c', '#38bdf8', '#7dd3fc', '#f0f9ff'];
-    for (var i = 0; i < 100; i++) {
-        var confetti = document.createElement('div');
+    const colors = ['#ffd166', '#fbbf24', '#f59e0b', '#f97316', '#ea580c', '#38bdf8', '#7dd3fc', '#f0f9ff'];
+    for (let i = 0; i < 100; i++) {
+        const confetti = document.createElement('div');
         confetti.className = 'confetti';
         confetti.style.left = Math.random() * 100 + '%';
         confetti.style.backgroundColor = colors[Math.floor(Math.random() * colors.length)];
@@ -1193,9 +1900,7 @@ function createConfetti() {
         confetti.style.animationDelay = (Math.random() * 0.5) + 's';
         container.appendChild(confetti);
 
-        setTimeout((function(c) {
-            return function() { c.remove(); };
-        })(confetti), 3000);
+        setTimeout(() => confetti.remove(), 3000);
     }
 }
 
@@ -1204,7 +1909,6 @@ function triggerDrawAnimation(playerName) {
     if (!state) return;
 
     const speed = getGameSpeedSeconds();
-
     const animDurationMs = Math.max(80, Math.min(800, speed * 1000 * 0.5));
     const animDurationSec = animDurationMs / 1000;
 
@@ -1212,25 +1916,22 @@ function triggerDrawAnimation(playerName) {
     if (!deck) return;
     const deckRect = deck.getBoundingClientRect();
 
-    const player = state.players.find(p => p.name === playerName);
+    const player = (state.players || []).find(p => p.name === playerName);
     if (!player) return;
 
     let targetX, targetY;
-
-    if (player.id === MY_PLAYER_ID) {
+    if (myPlayerId && player.id === myPlayerId) {
         const humanArea = document.getElementById('humanHandContainer');
+        if (!humanArea) return;
         const rect = humanArea.getBoundingClientRect();
         targetX = rect.left + rect.width / 2;
         targetY = rect.top + rect.height / 2;
     } else {
         const seat = document.getElementById('playerSeat-' + player.id);
-        if (seat) {
-            const seatRect = seat.getBoundingClientRect();
-            targetX = seatRect.left + seatRect.width / 2;
-            targetY = seatRect.top + seatRect.height / 2;
-        } else {
-            return;
-        }
+        if (!seat) return;
+        const seatRect = seat.getBoundingClientRect();
+        targetX = seatRect.left + seatRect.width / 2;
+        targetY = seatRect.top + seatRect.height / 2;
     }
 
     const card = document.createElement('div');
@@ -1249,9 +1950,7 @@ function triggerDrawAnimation(playerName) {
         card.style.transform = 'scale(0.5)';
     }, 50);
 
-    setTimeout(() => {
-        card.remove();
-    }, 50 + animDurationMs + 50);
+    setTimeout(() => card.remove(), 50 + animDurationMs + 50);
 }
 
 function triggerPlayAnimation(playerName) {
@@ -1261,12 +1960,14 @@ function triggerPlayAnimation(playerName) {
     const speed = getGameSpeedSeconds();
     const animDurationMs = Math.max(80, Math.min(800, speed * 1000 * 0.5));
 
-    const player = state.players.find(p => p.name === playerName);
+    const player = (state.players || []).find(p => p.name === playerName);
     if (!player) return;
 
     let startX, startY;
-    if (player.id === MY_PLAYER_ID) {
-        const rect = document.getElementById('humanHandContainer').getBoundingClientRect();
+    if (myPlayerId && player.id === myPlayerId) {
+        const humanArea = document.getElementById('humanHandContainer');
+        if (!humanArea) return;
+        const rect = humanArea.getBoundingClientRect();
         startX = rect.left + rect.width / 2;
         startY = rect.top + rect.height / 2;
     } else {
@@ -1302,13 +2003,14 @@ function triggerDiscardAnimation(playerName) {
     const speed = getGameSpeedSeconds();
     const animDurationMs = Math.max(80, Math.min(800, speed * 1000 * 0.5));
 
-    const player = state.players.find(p => p.name === playerName);
+    const player = (state.players || []).find(p => p.name === playerName);
     if (!player) return;
 
     let startX, startY;
-
-    if (player.id === MY_PLAYER_ID) {
-        const rect = document.getElementById('humanHandContainer').getBoundingClientRect();
+    if (myPlayerId && player.id === myPlayerId) {
+        const humanArea = document.getElementById('humanHandContainer');
+        if (!humanArea) return;
+        const rect = humanArea.getBoundingClientRect();
         startX = rect.left + rect.width / 2;
         startY = rect.top + rect.height / 2;
     } else {
