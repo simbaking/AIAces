@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 250 350" width="250" height="350">
+  <defs>
+    <!-- Deep Sapphire Cool-Blue Background -->
+    <radialGradient id="bgField" cx="50%" cy="46%" r="68%">
+      <stop offset="0%" stop-color="#194477"/>
+      <stop offset="52%" stop-color="#0d2546"/>
+      <stop offset="100%" stop-color="#061224"/>
+    </radialGradient>
+
+    <!-- Cool Blue Outer Edge Sheath -->
+    <linearGradient id="edgeSheath" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e2f0ff"/>
+      <stop offset="50%" stop-color="#c4dbf5"/>
+      <stop offset="100%" stop-color="#dcecff"/>
+    </linearGradient>
+
+    <!-- Vibrant Gold-to-Orange Accent Gradient -->
+    <linearGradient id="goldOrange" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffe082"/>
+      <stop offset="45%" stop-color="#fbbf24"/>
+      <stop offset="78%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+
+    <!-- Reversed Gold-Orange for depth -->
+    <linearGradient id="goldOrangeAlt" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="50%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#ffe082"/>
+    </linearGradient>
+
+    <!-- Medallion Radial Glow -->
+    <radialGradient id="medallionGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#f97316" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0d2546" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Medallion Core -->
+    <radialGradient id="medallionCore" cx="50%" cy="40%" r="60%">
+      <stop offset="0%" stop-color="#153763"/>
+      <stop offset="100%" stop-color="#071428"/>
+    </radialGradient>
+
+    <!-- Subtle Cool-Blue Geometric Diamond Lattice Pattern -->
+    <pattern id="diamondLattice" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M12 0 L24 12 L12 24 L0 12 Z" fill="none" stroke="#38bdf8" stroke-opacity="0.12" stroke-width="0.9"/>
+      <path d="M12 5 L19 12 L12 19 L5 12 Z" fill="none" stroke="#255385" stroke-opacity="0.40" stroke-width="0.8"/>
+      <circle cx="12" cy="12" r="1.2" fill="#fbbf24" fill-opacity="0.18"/>
+      <circle cx="0" cy="0" r="0.9" fill="#38bdf8" fill-opacity="0.16"/>
+      <circle cx="24" cy="0" r="0.9" fill="#38bdf8" fill-opacity="0.16"/>
+      <circle cx="0" cy="24" r="0.9" fill="#38bdf8" fill-opacity="0.16"/>
+      <circle cx="24" cy="24" r="0.9" fill="#38bdf8" fill-opacity="0.16"/>
+    </pattern>
+
+    <!-- Clip Path for Interior Pattern -->
+    <clipPath id="innerClip">
+      <rect x="18" y="18" width="214" height="314" rx="10"/>
+    </clipPath>
+
+    <!-- Soft Shadow for Central Emblem -->
+    <filter id="emblemGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3.5" flood-color="#f97316" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <!-- Outer Card Shell (Frost Blue Edge) -->
+  <rect x="2" y="2" width="246" height="346" rx="16" fill="url(#edgeSheath)"/>
+
+  <!-- Inner Deep Midnight Border -->
+  <rect x="10" y="10" width="230" height="330" rx="12" fill="#071426"/>
+
+  <!-- Main Sapphire Field -->
+  <rect x="18" y="18" width="214" height="314" rx="10" fill="url(#bgField)"/>
+
+  <!-- Geometric Cool-Blue Diamond Lattice Overlay -->
+  <g clip-path="url(#innerClip)">
+    <rect x="18" y="18" width="214" height="314" fill="url(#diamondLattice)"/>
+
+    <!-- Subtle Diagonal Sheen -->
+    <polygon points="18,18 155,18 18,220" fill="#7dd3fc" fill-opacity="0.04"/>
+    <polygon points="232,332 95,332 232,130" fill="#f97316" fill-opacity="0.04"/>
+
+    <!-- Radial Ambient Medallion Glow -->
+    <circle cx="125" cy="175" r="105" fill="url(#medallionGlow)"/>
+  </g>
+
+  <!-- Ornate Double Inner Frame in Gold-to-Orange -->
+  <rect x="18" y="18" width="214" height="314" rx="10" fill="none" stroke="url(#goldOrange)" stroke-width="2.2"/>
+  <rect x="25" y="25" width="200" height="300" rx="7" fill="none" stroke="url(#goldOrangeAlt)" stroke-width="1" stroke-opacity="0.65"/>
+
+  <!-- Corner Geometric Diamond Ornaments -->
+  <g fill="url(#goldOrange)">
+    <!-- Top Left -->
+    <polygon points="35,35 42,35 35,42"/>
+    <polygon points="41,41 46,36 51,41 46,46"/>
+    <!-- Top Right -->
+    <polygon points="215,35 208,35 215,42"/>
+    <polygon points="209,41 204,36 199,41 204,46"/>
+    <!-- Bottom Left -->
+    <polygon points="35,315 42,315 35,308"/>
+    <polygon points="41,309 46,314 51,309 46,304"/>
+    <!-- Bottom Right -->
+    <polygon points="215,315 208,315 215,308"/>
+    <polygon points="209,309 204,314 199,309 204,304"/>
+  </g>
+
+  <!-- Top & Bottom Center Micro-Accents -->
+  <g fill="none" stroke="url(#goldOrange)" stroke-width="1.2" opacity="0.85">
+    <line x1="78" y1="36" x2="112" y2="36"/>
+    <polygon points="125,31 130,36 125,41 120,36" fill="url(#goldOrange)" stroke="none"/>
+    <line x1="138" y1="36" x2="172" y2="36"/>
+
+    <line x1="78" y1="314" x2="112" y2="314"/>
+    <polygon points="125,309 130,314 125,319 120,314" fill="url(#goldOrange)" stroke="none"/>
+    <line x1="138" y1="314" x2="172" y2="314"/>
+  </g>
+
+  <!-- Subtle Starburst Rays Behind Central Medallion -->
+  <g stroke="#fbbf24" stroke-opacity="0.22" stroke-width="1.2" stroke-linecap="round">
+    <line x1="125" y1="88" x2="125" y2="104"/>
+    <line x1="125" y1="246" x2="125" y2="262"/>
+    <line x1="38" y1="175" x2="54" y2="175"/>
+    <line x1="196" y1="175" x2="212" y2="175"/>
+    <line x1="63" y1="113" x2="75" y2="125"/>
+    <line x1="175" y1="225" x2="187" y2="237"/>
+    <line x1="187" y1="113" x2="175" y2="125"/>
+    <line x1="75" y1="225" x2="63" y2="237"/>
+  </g>
+
+  <!-- Vertical Geometric Spine Lines -->
+  <g stroke="url(#goldOrange)" stroke-opacity="0.45" stroke-width="1">
+    <line x1="125" y1="52" x2="125" y2="82"/>
+    <line x1="125" y1="268" x2="125" y2="298"/>
+  </g>
+
+  <!-- Central Medallion Outer Diamond Halo -->
+  <polygon points="125,95 190,175 125,255 60,175" fill="none" stroke="#38bdf8" stroke-opacity="0.28" stroke-width="1.2"/>
+
+  <!-- Concentric Sapphire & Gold-Orange Rings -->
+  <circle cx="125" cy="175" r="59" fill="url(#medallionCore)" stroke="url(#goldOrange)" stroke-width="2.2"/>
+  <circle cx="125" cy="175" r="52" fill="none" stroke="#38bdf8" stroke-opacity="0.32" stroke-width="1"/>
+  <circle cx="125" cy="175" r="46" fill="none" stroke="url(#goldOrangeAlt)" stroke-width="1.3" stroke-dasharray="3 3"/>
+
+  <!-- Cardinal Nodes on Medallion -->
+  <g fill="url(#goldOrange)">
+    <circle cx="125" cy="116" r="2.6"/>
+    <circle cx="125" cy="234" r="2.6"/>
+    <circle cx="66" cy="175" r="2.6"/>
+    <circle cx="184" cy="175" r="2.6"/>
+  </g>
+
+  <!-- Modern Geometric Spade / Ace Emblem -->
+  <g filter="url(#emblemGlow)">
+    <path d="M125 138
+             C125 138 156 164 156 184
+             C156 196 146 203 136 201
+             C131 200 128 196 127 192
+             L127 201
+             C127 206 131 210 137 212
+             L113 212
+             C119 210 123 206 123 201
+             L123 192
+             C122 196 119 200 114 201
+             C104 203 94 196 94 184
+             C94 164 125 138 125 138 Z"
+          fill="url(#goldOrange)" stroke="#071426" stroke-width="1.2" stroke-linejoin="round"/>
+    <!-- Inner Geometric Cutout Accent -->
+    <polygon points="125,157 134,174 125,187 116,174" fill="#0d2546" fill-opacity="0.72"/>
+    <polygon points="125,163 130,174 125,181 120,174" fill="url(#goldOrangeAlt)"/>
+  </g>
+</svg>

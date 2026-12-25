@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: aces-2027
+    runtime: docker
+    branch: aces-2027
+    plan: free
+    healthCheckPath: /api/state

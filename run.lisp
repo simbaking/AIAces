@@ -1,4 +1,8 @@
-(load ".quicklisp/setup.lisp")
+(let ((ql-setup (or (probe-file ".quicklisp/setup.lisp")
+                    (probe-file "/root/quicklisp/setup.lisp"))))
+  (unless ql-setup
+    (error "Quicklisp setup.lisp not found"))
+  (load ql-setup))
 (load "server.lisp")
 (aces-game::start-server)
 (loop
@@ -7,5 +11,6 @@
         (if (eq form :eof)
             (sleep 3600)
             (print (eval form))))
-    (error (e) (format t "Error: ~A~%" e))))
-
+    (error (e)
+      (format *error-output* "Error: ~A~%" e)
+      (force-output *error-output*))))
