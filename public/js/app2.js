@@ -59,6 +59,10 @@ let lastSpeedSentAt = 0;
 let pendingSpeedValue = null;
 
 let isDragging = false;
+let selectedHandCardIdx = null;
+let suppressCardClickUntil = 0;
+let activeTouchDrag = null;
+let resizeSeatsTimer = null;
 let hasFiredConfetti = false;
 let hasClosedGameOverModal = false;
 
@@ -91,6 +95,7 @@ document.addEventListener('keydown', (e) => {
         if (!window.currentGameState || window.currentGameState.phase === 'LOBBY') return;
         nextMove();
     } else if (e.key === 'Escape') {
+        clearSelectedHandCard();
         closeRulesModal();
         const jokerModal = document.getElementById('jokerModal');
         if (jokerModal && jokerModal.style.display !== 'none') {
@@ -98,6 +103,35 @@ document.addEventListener('keydown', (e) => {
         }
     }
 });
+
+document.addEventListener('click', (e) => {
+    if (selectedHandCardIdx === null) return;
+    const t = e.target;
+    if (!t || typeof t.closest !== 'function') return;
+    if (
+        t.closest('.hand-card') ||
+        t.closest('#cardActionBar') ||
+        t.closest('#myStackSlot') ||
+        t.closest('#myDiscardSlot') ||
+        t.closest('.modal-overlay')
+    ) {
+        return;
+    }
+    clearSelectedHandCard();
+});
+
+function scheduleSeatReposition() {
+    if (resizeSeatsTimer !== null) {
+        clearTimeout(resizeSeatsTimer);
+    }
+    resizeSeatsTimer = setTimeout(() => {
+        resizeSeatsTimer = null;
+        repositionActiveSeats();
+    }, 60);
+}
+
+window.addEventListener('resize', scheduleSeatReposition);
+window.addEventListener('orientationchange', scheduleSeatReposition);
 
 function escapeHtml(value) {
     return String(value ?? '')
@@ -128,6 +162,7 @@ function getGameSpeedSeconds() {
 }
 
 function updateHudSpeedUI(data) {
+    const capsule = document.getElementById('hudSpeedCapsule');
     const slider = document.getElementById('gameSpeedSlider');
     const lockedBadge = document.getElementById('hudSpeedLockedBadge');
     const valueEl = document.getElementById('gameSpeedValue');
@@ -140,14 +175,17 @@ function updateHudSpeedUI(data) {
     const speed = clampGameSpeed(data.gameSpeed ?? serverGameSpeed);
 
     if (cpuCount === 0) {
+        if (capsule) capsule.style.display = 'none';
         slider.style.display = 'none';
         if (lockedBadge) lockedBadge.style.display = 'none';
         valueEl.textContent = 'No CPUs';
     } else if (isLocked) {
+        if (capsule) capsule.style.display = '';
         slider.style.display = 'none';
         if (lockedBadge) lockedBadge.style.display = 'inline-block';
         valueEl.textContent = speed.toFixed(1) + 's';
     } else {
+        if (capsule) capsule.style.display = '';
         slider.style.display = '';
         if (lockedBadge) lockedBadge.style.display = 'none';
         if (performance.now() > localSpeedInteractionUntil) {
@@ -285,6 +323,48 @@ function closeRulesModal() {
 }
 
 function getSeatPosition(visualIdx, totalPlayers) {
+    const tableEl = document.getElementById('poker-table');
+    const rect = tableEl ? tableEl.getBoundingClientRect() : null;
+    const w = (rect && rect.width > 0) ? rect.width : window.innerWidth;
+    const h = (rect && rect.height > 0) ? rect.height : window.innerHeight;
+    const aspect = w / Math.max(h, 1);
+
+    // Portrait & near-square tables (phones & portrait tablets)
+    if (aspect < 1.05) {
+        const isNarrowPhone = w < 460;
+        const portraitPresets = {
+            2: [{ x: 50, y: 84 }, { x: 50, y: 14 }],
+            3: [{ x: 50, y: 84 }, { x: 24, y: 24 }, { x: 76, y: 24 }],
+            4: isNarrowPhone
+                ? [{ x: 50, y: 84 }, { x: 23, y: 34 }, { x: 50, y: 13 }, { x: 77, y: 34 }]
+                : [{ x: 50, y: 83 }, { x: 20, y: 49 }, { x: 50, y: 14 }, { x: 80, y: 49 }],
+            5: [{ x: 50, y: 85 }, { x: 23, y: 66 }, { x: 24, y: 25 }, { x: 76, y: 25 }, { x: 77, y: 66 }],
+            6: [{ x: 50, y: 86 }, { x: 23, y: 66 }, { x: 23, y: 29 }, { x: 50, y: 12 }, { x: 77, y: 29 }, { x: 77, y: 66 }]
+        };
+        const pPreset = portraitPresets[totalPlayers];
+        if (pPreset && pPreset[visualIdx]) return pPreset[visualIdx];
+        const angleDeg = 90 + (360 / totalPlayers) * visualIdx;
+        const rad = angleDeg * (Math.PI / 180);
+        return {
+            x: 50 + Math.cos(rad) * 35,
+            y: 49 + Math.sin(rad) * 37
+        };
+    }
+
+    // Ultra-wide short landscape tables (phones in landscape)
+    if (aspect > 2.15 && h < 340) {
+        const shortPresets = {
+            2: [{ x: 50, y: 80 }, { x: 50, y: 17 }],
+            3: [{ x: 50, y: 80 }, { x: 20, y: 26 }, { x: 80, y: 26 }],
+            4: [{ x: 50, y: 80 }, { x: 16, y: 49 }, { x: 50, y: 17 }, { x: 84, y: 49 }],
+            5: [{ x: 50, y: 80 }, { x: 17, y: 66 }, { x: 23, y: 23 }, { x: 77, y: 23 }, { x: 83, y: 66 }],
+            6: [{ x: 50, y: 80 }, { x: 16, y: 67 }, { x: 22, y: 23 }, { x: 50, y: 17 }, { x: 78, y: 23 }, { x: 84, y: 67 }]
+        };
+        const sPreset = shortPresets[totalPlayers];
+        if (sPreset && sPreset[visualIdx]) return sPreset[visualIdx];
+    }
+
+    // Standard desktop / laptop / landscape tablet
     const presets = {
         2: [{ x: 50, y: 81.5 }, { x: 50, y: 15 }],
         3: [{ x: 50, y: 81.5 }, { x: 21, y: 27 }, { x: 79, y: 27 }],
@@ -300,6 +380,276 @@ function getSeatPosition(visualIdx, totalPlayers) {
         x: 50 + Math.cos(rad) * 41,
         y: 49 + Math.sin(rad) * 35
     };
+}
+
+function repositionActiveSeats() {
+    const state = isViewingHistory && gameHistory[historyIndex]
+        ? gameHistory[historyIndex]
+        : window.currentGameState;
+    if (!state || state.phase === 'LOBBY' || !Array.isArray(state.players)) return;
+    const players = state.players;
+    const totalPlayers = players.length;
+    if (!totalPlayers) return;
+    const myIdx = myPlayerId ? players.findIndex(p => p.id === myPlayerId) : -1;
+    const seatOffset = myIdx >= 0 ? myIdx : 0;
+    players.forEach((player, idx) => {
+        const seatDiv = document.getElementById('playerSeat-' + player.id);
+        if (!seatDiv) return;
+        const visualIdx = (idx - seatOffset + totalPlayers) % totalPlayers;
+        const pos = getSeatPosition(visualIdx, totalPlayers);
+        seatDiv.style.left = `${pos.x}%`;
+        seatDiv.style.top = `${pos.y}%`;
+    });
+}
+
+function canActOnHandCards(state, isHistoryFrame = false) {
+    if (!state || state.phase === 'LOBBY' || state.gameOver || state.effectState) return false;
+    if (isViewingHistory || isHistoryFrame || !myPlayerId) return false;
+    const players = Array.isArray(state.players) ? state.players : [];
+    const currentPlayer = players[state.currentPlayerIndex];
+    if (!currentPlayer || currentPlayer.id !== myPlayerId) return false;
+    return Boolean(currentPlayer.hasDrawn);
+}
+
+function cleanupTouchDrag() {
+    if (activeTouchDrag && activeTouchDrag.ghostEl) {
+        activeTouchDrag.ghostEl.remove();
+    }
+    if (activeTouchDrag && activeTouchDrag.cardEl) {
+        activeTouchDrag.cardEl.classList.remove('is-touch-dragging');
+    }
+    activeTouchDrag = null;
+    const myStack = document.getElementById('myStackSlot');
+    const myDiscard = document.getElementById('myDiscardSlot');
+    if (myStack) myStack.classList.remove('drop-active-gold');
+    if (myDiscard) myDiscard.classList.remove('drop-active-orange');
+}
+
+function isMyTurnBeforeDraw(state, isHistoryFrame = false) {
+    if (!state || state.phase === 'LOBBY' || state.gameOver || state.effectState) return false;
+    if (isViewingHistory || isHistoryFrame || !myPlayerId) return false;
+    const players = Array.isArray(state.players) ? state.players : [];
+    const currentPlayer = players[state.currentPlayerIndex];
+    return Boolean(currentPlayer && currentPlayer.id === myPlayerId && !currentPlayer.hasDrawn);
+}
+
+function syncSelectedHandCardUI() {
+    const state = window.currentGameState;
+    const me = (state && myPlayerId && Array.isArray(state.players))
+        ? state.players.find(p => p.id === myPlayerId)
+        : null;
+    const handLen = (me && Array.isArray(me.hand)) ? me.hand.length : 0;
+
+    if (
+        selectedHandCardIdx === null ||
+        selectedHandCardIdx < 0 ||
+        selectedHandCardIdx >= handLen ||
+        !state ||
+        state.phase === 'LOBBY' ||
+        state.gameOver ||
+        isViewingHistory
+    ) {
+        selectedHandCardIdx = null;
+    }
+
+    const hasSelection = selectedHandCardIdx !== null;
+    const canAct = hasSelection && canActOnHandCards(state, false);
+    const mustDrawFirst = hasSelection && isMyTurnBeforeDraw(state, false);
+    const showActionBar = canAct || mustDrawFirst;
+
+    document.body.classList.toggle('has-selected-card', showActionBar);
+
+    const wrappers = document.querySelectorAll('#humanHandContainer .card-wrapper');
+    wrappers.forEach((el, idx) => {
+        el.classList.toggle('is-selected', hasSelection && idx === selectedHandCardIdx);
+    });
+
+    const actionBar = document.getElementById('cardActionBar');
+    const drawBtn = document.getElementById('cardActionDrawBtn');
+    const playBtn = document.getElementById('cardActionPlayBtn');
+    const discardBtn = document.getElementById('cardActionDiscardBtn');
+    if (actionBar) {
+        actionBar.style.display = showActionBar ? 'flex' : 'none';
+    }
+    if (drawBtn) drawBtn.style.display = mustDrawFirst ? 'inline-flex' : 'none';
+    if (playBtn) playBtn.style.display = canAct ? 'inline-flex' : 'none';
+    if (discardBtn) discardBtn.style.display = canAct ? 'inline-flex' : 'none';
+
+    const myStack = document.getElementById('myStackSlot');
+    const myDiscard = document.getElementById('myDiscardSlot');
+    if (myStack) myStack.classList.toggle('drop-ready-gold', canAct);
+    if (myDiscard) myDiscard.classList.toggle('drop-ready-orange', canAct);
+}
+
+function clearSelectedHandCard() {
+    selectedHandCardIdx = null;
+    syncSelectedHandCardUI();
+}
+
+function playSelectedHandCard() {
+    if (selectedHandCardIdx === null) return;
+    const idx = selectedHandCardIdx;
+    clearSelectedHandCard();
+    playCard(idx);
+}
+
+function discardSelectedHandCard() {
+    if (selectedHandCardIdx === null) return;
+    const idx = selectedHandCardIdx;
+    clearSelectedHandCard();
+    discardCard(idx);
+}
+
+function hitTestDropSlot(clientX, clientY) {
+    const pad = 16;
+    const stackEl = document.getElementById('myStackSlot');
+    const discardEl = document.getElementById('myDiscardSlot');
+
+    // Probe both direct fingertip and slightly above fingertip (where floating ghost sits on phones)
+    const testPoints = [
+        { x: clientX, y: clientY },
+        { x: clientX, y: clientY - 26 }
+    ];
+
+    if (stackEl && discardEl) {
+        const sr = stackEl.getBoundingClientRect();
+        const dr = discardEl.getBoundingClientRect();
+        const midX = (sr.right + dr.left) / 2;
+        const top = Math.min(sr.top, dr.top) - pad;
+        const bottom = Math.max(sr.bottom, dr.bottom) + pad;
+
+        for (const pt of testPoints) {
+            if (pt.y < top || pt.y > bottom) continue;
+            if (pt.x >= sr.left - pad && pt.x < midX) return 'STACK';
+            if (pt.x >= midX && pt.x <= dr.right + pad) return 'DISCARD';
+        }
+        return null;
+    }
+
+    for (const pt of testPoints) {
+        if (stackEl) {
+            const r = stackEl.getBoundingClientRect();
+            if (pt.x >= r.left - pad && pt.x <= r.right + pad && pt.y >= r.top - pad && pt.y <= r.bottom + pad) {
+                return 'STACK';
+            }
+        }
+        if (discardEl) {
+            const r = discardEl.getBoundingClientRect();
+            if (pt.x >= r.left - pad && pt.x <= r.right + pad && pt.y >= r.top - pad && pt.y <= r.bottom + pad) {
+                return 'DISCARD';
+            }
+        }
+    }
+    return null;
+}
+
+function attachTouchDragHandlers(cardDiv, cardIndex, imgSrc) {
+    cardDiv.addEventListener('touchstart', (e) => {
+        if (e.touches.length !== 1) return;
+        const touch = e.touches[0];
+        cleanupTouchDrag();
+        activeTouchDrag = {
+            cardIndex,
+            imgSrc,
+            cardEl: cardDiv,
+            startX: touch.clientX,
+            startY: touch.clientY,
+            lastX: touch.clientX,
+            lastY: touch.clientY,
+            moved: false,
+            scrubbingOnly: false,
+            ghostEl: null
+        };
+    }, { passive: true });
+
+    cardDiv.addEventListener('touchmove', (e) => {
+        if (!activeTouchDrag || activeTouchDrag.cardIndex !== cardIndex || e.touches.length !== 1) return;
+        const touch = e.touches[0];
+        const dx = touch.clientX - activeTouchDrag.startX;
+        const dy = touch.clientY - activeTouchDrag.startY;
+        activeTouchDrag.lastX = touch.clientX;
+        activeTouchDrag.lastY = touch.clientY;
+
+        if (!activeTouchDrag.moved && !activeTouchDrag.scrubbingOnly) {
+            if (Math.hypot(dx, dy) < 10) return;
+            if (!canActOnHandCards(window.currentGameState, false)) {
+                activeTouchDrag.scrubbingOnly = true;
+            } else {
+                activeTouchDrag.moved = true;
+                isDragging = true;
+                cardDiv.classList.add('is-touch-dragging');
+
+                const ghost = document.createElement('div');
+                ghost.className = 'touch-drag-ghost';
+                ghost.innerHTML = `<img src="${imgSrc}" alt="" />`;
+                ghost.style.left = `${touch.clientX}px`;
+                ghost.style.top = `${touch.clientY}px`;
+                document.body.appendChild(ghost);
+                activeTouchDrag.ghostEl = ghost;
+            }
+        }
+
+        if (activeTouchDrag.scrubbingOnly) {
+            if (e.cancelable) e.preventDefault();
+            const elUnderFinger = document.elementFromPoint(touch.clientX, touch.clientY);
+            const wrapper = elUnderFinger && typeof elUnderFinger.closest === 'function'
+                ? elUnderFinger.closest('#humanHandContainer .card-wrapper')
+                : null;
+            if (wrapper && wrapper.dataset.cardIndex !== undefined) {
+                const hoveredIdx = parseInt(wrapper.dataset.cardIndex, 10);
+                if (Number.isFinite(hoveredIdx) && hoveredIdx !== selectedHandCardIdx) {
+                    selectedHandCardIdx = hoveredIdx;
+                    syncSelectedHandCardUI();
+                }
+            }
+            return;
+        }
+
+        if (activeTouchDrag.moved) {
+            if (e.cancelable) e.preventDefault();
+            if (activeTouchDrag.ghostEl) {
+                activeTouchDrag.ghostEl.style.left = `${touch.clientX}px`;
+                activeTouchDrag.ghostEl.style.top = `${touch.clientY}px`;
+            }
+            const target = hitTestDropSlot(touch.clientX, touch.clientY);
+            const myStack = document.getElementById('myStackSlot');
+            const myDiscard = document.getElementById('myDiscardSlot');
+            if (myStack) myStack.classList.toggle('drop-active-gold', target === 'STACK');
+            if (myDiscard) myDiscard.classList.toggle('drop-active-orange', target === 'DISCARD');
+        }
+    }, { passive: false });
+
+    const finishTouch = (isCancel) => {
+        if (!activeTouchDrag || activeTouchDrag.cardIndex !== cardIndex) return;
+        const drag = activeTouchDrag;
+        cleanupTouchDrag();
+        if (drag.scrubbingOnly) {
+            suppressCardClickUntil = performance.now() + 350;
+            return;
+        }
+        if (drag.moved) {
+            isDragging = false;
+            suppressCardClickUntil = performance.now() + 350;
+            if (!isCancel && canActOnHandCards(window.currentGameState, false)) {
+                const target = hitTestDropSlot(drag.lastX, drag.lastY);
+                if (target === 'STACK') {
+                    clearSelectedHandCard();
+                    playCard(cardIndex);
+                    return;
+                }
+                if (target === 'DISCARD') {
+                    clearSelectedHandCard();
+                    discardCard(cardIndex);
+                    return;
+                }
+            }
+            lastRenderedMoveCount = null;
+            fetchGameState();
+        }
+    };
+
+    cardDiv.addEventListener('touchend', () => finishTouch(false));
+    cardDiv.addEventListener('touchcancel', () => finishTouch(true));
 }
 
 function getCardImagePath(suit, rank) {
@@ -328,6 +678,11 @@ function clearBoardForLobby() {
     hasFiredConfetti = false;
     hasClosedGameOverModal = false;
     isDragging = false;
+    cleanupTouchDrag();
+    selectedHandCardIdx = null;
+    document.body.classList.remove('has-selected-card');
+    const cardActionBar = document.getElementById('cardActionBar');
+    if (cardActionBar) cardActionBar.style.display = 'none';
     window.sevenCardIdx = undefined;
 
     const opponentsContainer = document.getElementById('opponentsContainer');
@@ -1172,6 +1527,7 @@ function renderGame(state, options = {}) {
     lastRenderedEffectKey = effectKey;
 
     if (!isHistoryFrame && state.moveCount !== lastMoveCount) {
+        selectedHandCardIdx = null;
         lastMoveCount = state.moveCount;
         if (state.gameMessage) {
             if (state.gameMessage.includes(' drew a card.')) {
@@ -1306,7 +1662,7 @@ function renderGame(state, options = {}) {
 
         const seatDiv = document.createElement('div');
         seatDiv.id = 'playerSeat-' + player.id;
-        seatDiv.className = `seat ${isActive ? 'active-turn' : ''}`;
+        seatDiv.className = `seat${isActive ? ' active-turn' : ''}${isMe ? ' is-me' : ''}`;
         seatDiv.style.left = `${pos.x}%`;
         seatDiv.style.top = `${pos.y}%`;
 
@@ -1326,6 +1682,7 @@ function renderGame(state, options = {}) {
         stackDiv.className = 'card-slot stack stack-slot cascading-stack deck-3d';
 
         if (isMe) {
+            stackDiv.id = 'myStackSlot';
             stackDiv.ondragover = (e) => {
                 if (isViewingHistory || isHistoryFrame || !isMyTurn || !player.hasDrawn || state.effectState) return;
                 e.preventDefault();
@@ -1340,7 +1697,13 @@ function renderGame(state, options = {}) {
                 stackDiv.classList.remove('drop-active-gold');
                 const cardIndex = e.dataTransfer.getData('text/plain');
                 if (cardIndex !== '') {
+                    clearSelectedHandCard();
                     playCard(cardIndex);
+                }
+            };
+            stackDiv.onclick = () => {
+                if (selectedHandCardIdx !== null && canActOnHandCards(state, isHistoryFrame)) {
+                    playSelectedHandCard();
                 }
             };
         }
@@ -1375,6 +1738,7 @@ function renderGame(state, options = {}) {
         discardDiv.className = 'card-slot stack discard-slot deck-3d';
 
         if (isMe) {
+            discardDiv.id = 'myDiscardSlot';
             discardDiv.ondragover = (e) => {
                 if (isViewingHistory || isHistoryFrame || !isMyTurn || !player.hasDrawn || state.effectState) return;
                 e.preventDefault();
@@ -1389,7 +1753,13 @@ function renderGame(state, options = {}) {
                 discardDiv.classList.remove('drop-active-orange');
                 const cardIndex = e.dataTransfer.getData('text/plain');
                 if (cardIndex !== '') {
+                    clearSelectedHandCard();
                     discardCard(cardIndex);
+                }
+            };
+            discardDiv.onclick = () => {
+                if (selectedHandCardIdx !== null && canActOnHandCards(state, isHistoryFrame)) {
+                    discardSelectedHandCard();
                 }
             };
         }
@@ -1429,13 +1799,15 @@ function renderGame(state, options = {}) {
             player.hand.forEach((card, cardIndex) => {
                 const cardDiv = document.createElement('div');
                 cardDiv.className = 'card-wrapper hand-card';
+                cardDiv.dataset.cardIndex = String(cardIndex);
                 cardDiv.style.cssText = `--i:${cardIndex}; --total:${player.hand.length}`;
 
                 const innerContainer = document.createElement('div');
                 innerContainer.className = 'card-container';
 
+                const imgSrc = getCardImagePath(card.suit, card.rank);
                 const img = document.createElement('img');
-                img.src = getCardImagePath(card.suit, card.rank);
+                img.src = imgSrc;
                 img.className = 'card-img';
                 img.draggable = false;
 
@@ -1454,16 +1826,56 @@ function renderGame(state, options = {}) {
                     fetchGameState();
                 };
 
+                cardDiv.onclick = (e) => {
+                    if (performance.now() < suppressCardClickUntil) return;
+                    e.stopPropagation();
+                    if (isViewingHistory || isHistoryFrame) return;
+
+                    // Lift/inspect tapped card on phones & touch devices anytime (even between turns)
+                    selectedHandCardIdx = (selectedHandCardIdx === cardIndex) ? null : cardIndex;
+                    syncSelectedHandCardUI();
+
+                    if (
+                        selectedHandCardIdx !== null &&
+                        isMyTurn &&
+                        !player.hasDrawn &&
+                        !state.effectState &&
+                        !state.gameOver
+                    ) {
+                        const deckEl = document.getElementById('deckPile');
+                        if (deckEl && typeof deckEl.animate === 'function') {
+                            deckEl.animate(
+                                [
+                                    { transform: 'scale(1)' },
+                                    { transform: 'translateY(-8px) scale(1.1)' },
+                                    { transform: 'scale(1)' }
+                                ],
+                                { duration: 320, easing: 'ease-out' }
+                            );
+                        }
+                    }
+                };
+
+                if (!isViewingHistory && !isHistoryFrame) {
+                    attachTouchDragHandlers(cardDiv, cardIndex, imgSrc);
+                }
+
                 humanHandContainer.appendChild(cardDiv);
             });
         }
 
         opponentsContainer.appendChild(seatDiv);
     });
+
+    if (isHistoryFrame || isViewingHistory) {
+        selectedHandCardIdx = null;
+    }
+    syncSelectedHandCardUI();
 }
 
 function drawCard() {
     if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    clearSelectedHandCard();
     fetch(`/api/draw?player=${encodeURIComponent(myPlayerId)}&${browserParam()}${gameParam()}`, { method: 'POST', cache: 'no-store' })
         .then(() => {
             lastRenderedMoveCount = null;
@@ -1474,6 +1886,7 @@ function drawCard() {
 
 function playCard(cardIndex) {
     if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    clearSelectedHandCard();
 
     const state = window.currentGameState;
     if (state && Array.isArray(state.players)) {
@@ -1576,6 +1989,7 @@ function showJokerModal(cardIndex) {
 
 function discardCard(cardIndex) {
     if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    clearSelectedHandCard();
     fetch(`/api/discard?player=${encodeURIComponent(myPlayerId)}&cardidx=${encodeURIComponent(cardIndex)}&${browserParam()}${gameParam()}`, {
         method: 'POST',
         cache: 'no-store'
@@ -1589,6 +2003,7 @@ function discardCard(cardIndex) {
 
 function skipTurn() {
     if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    clearSelectedHandCard();
     fetch(`/api/skip?player=${encodeURIComponent(myPlayerId)}&${browserParam()}${gameParam()}`, {
         method: 'POST',
         cache: 'no-store'
@@ -1811,6 +2226,19 @@ function topFourInOrder(stack) {
     return isUp || isDown;
 }
 
+function formatCardShort(card) {
+    if (!card) return '';
+    if (card.rank === 'JOKER') return '★';
+    const rankShort = {
+        ACE: 'A', TWO: '2', THREE: '3', FOUR: '4', FIVE: '5', SIX: '6',
+        SEVEN: '7', EIGHT: '8', NINE: '9', TEN: '10', JACK: 'J', QUEEN: 'Q', KING: 'K'
+    }[card.rank] || String(card.rank || '');
+    const suitShort = {
+        SPADES: '♠', HEARTS: '♥', DIAMONDS: '♦', CLUBS: '♣'
+    }[card.suit] || '';
+    return `${rankShort}${suitShort}`;
+}
+
 function renderEffectModal(state) {
     const effect = state.effectState;
     const content = document.getElementById('effectModalContent');
@@ -1823,7 +2251,7 @@ function renderEffectModal(state) {
     if (effect.type === 'SEVEN') {
         window.sevenCardIdx = undefined;
         const myHand = (me && me.hand) || [];
-        html += `<p class="effect-subtitle">Select a card from your hand (no Ace or Joker) to place on an opponent's stack.</p>`;
+        html += `<p class="effect-subtitle">Select a card from your hand (no Ace or Joker), then tap an opponent to place it on their stack.</p>`;
         html += `<div class="effect-cards-grid">`;
         myHand.forEach((c, idx) => {
             const blocked = c.rank === 'ACE' || c.rank === 'JOKER';
@@ -1837,7 +2265,10 @@ function renderEffectModal(state) {
         html += `<p class="field-label" style="text-align:center;">Choose Target Opponent</p>`;
         html += `<div class="effect-cards-grid" style="margin-top:0.5rem;">`;
         opps.forEach(opp => {
-            html += `<button type="button" onclick="if(window.sevenCardIdx!==undefined) resolveEffect({targetId: '${escapeHtml(opp.id)}', cardIdx: window.sevenCardIdx})" class="btn-accent">${escapeHtml(opp.name)}</button>`;
+            const topCard = (opp.stack && opp.stack[0]) || opp.topStack || null;
+            const sLen = typeof opp.stackSize === 'number' ? opp.stackSize : ((opp.stack && opp.stack.length) || 0);
+            const stackMeta = topCard ? ` · ${formatCardShort(topCard)} (${sLen})` : ' · Empty';
+            html += `<button type="button" onclick="if(window.sevenCardIdx!==undefined) resolveEffect({targetId: '${escapeHtml(opp.id)}', cardIdx: window.sevenCardIdx})" class="btn-accent">${escapeHtml(opp.name)}<span class="btn-submeta">${escapeHtml(stackMeta)}</span></button>`;
         });
         html += `</div>`;
     }
@@ -1845,15 +2276,22 @@ function renderEffectModal(state) {
         html += `<p class="effect-subtitle">Steal a random card from an opponent's hand, top stack, or top discard.</p>`;
         html += `<div class="effect-target-list">`;
         opps.forEach(opp => {
-            const handDisabled = !opp.handSize || opp.handSize <= 0 ? 'disabled' : '';
-            const stackDisabled = opp.stackSize <= 1 ? 'disabled' : '';
-            const discardDisabled = !opp.discardPile || opp.discardPile.length === 0 ? 'disabled' : '';
+            const hLen = opp.handSize || 0;
+            const sLen = typeof opp.stackSize === 'number' ? opp.stackSize : ((opp.stack && opp.stack.length) || 0);
+            const dLen = (opp.discardPile && opp.discardPile.length) || 0;
+            const topStack = (opp.stack && opp.stack[0]) || opp.topStack || null;
+            const topDisc = (opp.discardPile && opp.discardPile[0]) || null;
+            const handDisabled = hLen <= 0 ? 'disabled' : '';
+            const stackDisabled = sLen <= 1 ? 'disabled' : '';
+            const discardDisabled = dLen === 0 ? 'disabled' : '';
+            const stackLabel = topStack && sLen > 0 ? `Stack (${formatCardShort(topStack)}·${sLen})` : `Stack (${sLen})`;
+            const discLabel = topDisc ? `Discard (${formatCardShort(topDisc)})` : 'Discard (0)';
             html += `<div class="effect-target-row">
                 <span class="effect-target-name">${escapeHtml(opp.name)}</span>
                 <div class="effect-target-actions">
-                    <button type="button" class="btn-cool" ${handDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'HAND'})">Hand</button>
-                    <button type="button" class="btn-accent" ${stackDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'STACK'})">Stack</button>
-                    <button type="button" class="btn-cool" ${discardDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'DISCARD'})">Discard</button>
+                    <button type="button" class="btn-cool" ${handDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'HAND'})">Hand (${hLen})</button>
+                    <button type="button" class="btn-accent" ${stackDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'STACK'})">${escapeHtml(stackLabel)}</button>
+                    <button type="button" class="btn-cool" ${discardDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'DISCARD'})">${escapeHtml(discLabel)}</button>
                 </div>
             </div>`;
         });
@@ -1863,11 +2301,14 @@ function renderEffectModal(state) {
         html += `<p class="effect-subtitle">Take the top 3 cards from an opponent's stack (requires at least 4 cards in order).</p>`;
         html += `<div class="effect-target-list">`;
         opps.forEach(opp => {
+            const sLen = typeof opp.stackSize === 'number' ? opp.stackSize : ((opp.stack && opp.stack.length) || 0);
+            const topStack = (opp.stack && opp.stack[0]) || opp.topStack || null;
             const stackDisabled = !topFourInOrder(opp.stack) ? 'disabled' : '';
+            const meta = topStack ? ` (${formatCardShort(topStack)} · ${sLen})` : ` (${sLen})`;
             html += `<div class="effect-target-row">
                 <span class="effect-target-name">${escapeHtml(opp.name)}</span>
                 <div class="effect-target-actions">
-                    <button type="button" class="btn-accent" ${stackDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'STACK'})">Take 3 from Stack</button>
+                    <button type="button" class="btn-accent" ${stackDisabled} onclick="resolveEffect({targetId: '${escapeHtml(opp.id)}', choice: 'STACK'})">Take 3${escapeHtml(meta)}</button>
                 </div>
             </div>`;
         });
@@ -2003,11 +2444,18 @@ function triggerPlayAnimation(playerName) {
     card.style.top = (startY - 42) + 'px';
     document.body.appendChild(card);
 
+    const destEl = (myPlayerId && player.id === myPlayerId)
+        ? document.getElementById('myStackSlot')
+        : document.getElementById('playerSeat-' + player.id);
+    const destRect = destEl ? destEl.getBoundingClientRect() : null;
+    const endX = destRect ? (destRect.left + destRect.width / 2 - 30) : (window.innerWidth / 2 - 30);
+    const endY = destRect ? (destRect.top + destRect.height / 2 - 42) : (window.innerHeight * 0.4 - 42);
+
     setTimeout(() => {
-        card.style.left = (window.innerWidth / 2 - 30) + 'px';
-        card.style.top = '250px';
+        card.style.left = endX + 'px';
+        card.style.top = endY + 'px';
         card.style.opacity = '0';
-        card.style.transform = 'scale(1.2) rotate(10deg)';
+        card.style.transform = 'scale(1.15) rotate(8deg)';
     }, 50);
     setTimeout(() => card.remove(), 50 + animDurationMs + 50);
 }
