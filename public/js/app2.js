@@ -331,15 +331,15 @@ function getSeatPosition(visualIdx, totalPlayers) {
 
     // Portrait & near-square tables (phones & portrait tablets)
     if (aspect < 1.05) {
-        const isNarrowPhone = w < 460;
+        const isNarrowPhone = w < 520;
         const portraitPresets = {
-            2: [{ x: 50, y: 84 }, { x: 50, y: 14 }],
-            3: [{ x: 50, y: 84 }, { x: 24, y: 24 }, { x: 76, y: 24 }],
+            2: [{ x: 50, y: 82 }, { x: 50, y: 17 }],
+            3: [{ x: 50, y: 82 }, { x: 25, y: 22 }, { x: 75, y: 22 }],
             4: isNarrowPhone
-                ? [{ x: 50, y: 84 }, { x: 23, y: 34 }, { x: 50, y: 13 }, { x: 77, y: 34 }]
+                ? [{ x: 50, y: 83.5 }, { x: 24, y: 33 }, { x: 50, y: 13 }, { x: 76, y: 33 }]
                 : [{ x: 50, y: 83 }, { x: 20, y: 49 }, { x: 50, y: 14 }, { x: 80, y: 49 }],
-            5: [{ x: 50, y: 85 }, { x: 23, y: 66 }, { x: 24, y: 25 }, { x: 76, y: 25 }, { x: 77, y: 66 }],
-            6: [{ x: 50, y: 86 }, { x: 23, y: 66 }, { x: 23, y: 29 }, { x: 50, y: 12 }, { x: 77, y: 29 }, { x: 77, y: 66 }]
+            5: [{ x: 50, y: 85.5 }, { x: 23.5, y: 65 }, { x: 24, y: 25 }, { x: 76, y: 25 }, { x: 76.5, y: 65 }],
+            6: [{ x: 50, y: 85.5 }, { x: 23.5, y: 65.5 }, { x: 23.5, y: 29.5 }, { x: 50, y: 12 }, { x: 76.5, y: 29.5 }, { x: 76.5, y: 65.5 }]
         };
         const pPreset = portraitPresets[totalPlayers];
         if (pPreset && pPreset[visualIdx]) return pPreset[visualIdx];
@@ -352,13 +352,13 @@ function getSeatPosition(visualIdx, totalPlayers) {
     }
 
     // Ultra-wide short landscape tables (phones in landscape)
-    if (aspect > 2.15 && h < 340) {
+    if (aspect > 1.95 && h < 360) {
         const shortPresets = {
-            2: [{ x: 50, y: 80 }, { x: 50, y: 17 }],
-            3: [{ x: 50, y: 80 }, { x: 20, y: 26 }, { x: 80, y: 26 }],
-            4: [{ x: 50, y: 80 }, { x: 16, y: 49 }, { x: 50, y: 17 }, { x: 84, y: 49 }],
-            5: [{ x: 50, y: 80 }, { x: 17, y: 66 }, { x: 23, y: 23 }, { x: 77, y: 23 }, { x: 83, y: 66 }],
-            6: [{ x: 50, y: 80 }, { x: 16, y: 67 }, { x: 22, y: 23 }, { x: 50, y: 17 }, { x: 78, y: 23 }, { x: 84, y: 67 }]
+            2: [{ x: 66, y: 72 }, { x: 34, y: 28 }],
+            3: [{ x: 50, y: 79 }, { x: 18, y: 28 }, { x: 82, y: 28 }],
+            4: [{ x: 66, y: 75 }, { x: 16, y: 55 }, { x: 34, y: 24 }, { x: 84, y: 42 }],
+            5: [{ x: 50, y: 80 }, { x: 16, y: 65 }, { x: 22, y: 23 }, { x: 78, y: 23 }, { x: 84, y: 65 }],
+            6: [{ x: 65, y: 77 }, { x: 16, y: 66 }, { x: 20, y: 23 }, { x: 38, y: 20 }, { x: 79, y: 23 }, { x: 84, y: 66 }]
         };
         const sPreset = shortPresets[totalPlayers];
         if (sPreset && sPreset[visualIdx]) return sPreset[visualIdx];
