@@ -333,13 +333,13 @@ function getSeatPosition(visualIdx, totalPlayers) {
     if (aspect < 1.05) {
         const isNarrowPhone = w < 520;
         const portraitPresets = {
-            2: [{ x: 50, y: 82 }, { x: 50, y: 17 }],
-            3: [{ x: 50, y: 82 }, { x: 25, y: 22 }, { x: 75, y: 22 }],
+            2: [{ x: 50, y: 81 }, { x: 50, y: 18 }],
+            3: [{ x: 50, y: 81.5 }, { x: 25, y: 21 }, { x: 75, y: 21 }],
             4: isNarrowPhone
-                ? [{ x: 50, y: 83.5 }, { x: 24, y: 33 }, { x: 50, y: 13 }, { x: 76, y: 33 }]
+                ? [{ x: 50, y: 83.5 }, { x: 23, y: 33 }, { x: 50, y: 13 }, { x: 77, y: 33 }]
                 : [{ x: 50, y: 83 }, { x: 20, y: 49 }, { x: 50, y: 14 }, { x: 80, y: 49 }],
-            5: [{ x: 50, y: 85.5 }, { x: 23.5, y: 65 }, { x: 24, y: 25 }, { x: 76, y: 25 }, { x: 76.5, y: 65 }],
-            6: [{ x: 50, y: 85.5 }, { x: 23.5, y: 65.5 }, { x: 23.5, y: 29.5 }, { x: 50, y: 12 }, { x: 76.5, y: 29.5 }, { x: 76.5, y: 65.5 }]
+            5: [{ x: 50, y: 85 }, { x: 23, y: 65 }, { x: 23.5, y: 24 }, { x: 76.5, y: 24 }, { x: 77, y: 65 }],
+            6: [{ x: 50, y: 85.5 }, { x: 23, y: 65.5 }, { x: 23, y: 29 }, { x: 50, y: 11.5 }, { x: 77, y: 29 }, { x: 77, y: 65.5 }]
         };
         const pPreset = portraitPresets[totalPlayers];
         if (pPreset && pPreset[visualIdx]) return pPreset[visualIdx];
