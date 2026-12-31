@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/css/style.css?v=30" />
+    <link rel="stylesheet" href="/css/style.css?v=32" />
     <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js"></script>
 </head>
 <body>
@@ -99,7 +99,7 @@
                     </div>
 
                     <div id="deckPile" class="card-slot deck deck-3d" onclick="drawCard()" title="Click to Draw a Card">
-                        <img src="/images/cards/card-back.svg" class="card-img" alt="Draw Deck" />
+                        <img src="/images/cards/card-back.svg" class="card-img" alt="Draw Deck" draggable="false" />
                         <span class="deck-draw-hint">DRAW</span>
                     </div>
 
@@ -252,7 +252,34 @@
                         </div>
                     </div>
 
-                    <div class="lobby-field">
+                    <div class="lobby-field" id="offerCpuLevelSection">
+                        <div class="lobby-section-row">
+                            <span class="field-label">CPU Level</span>
+                            <span id="offerCpuLevelMeta" class="speed-value">Random</span>
+                        </div>
+                        <div class="offer-mode-row" id="offerCpuModePills" role="radiogroup" aria-label="CPU Level Selection Mode">
+                            <button type="button" class="cpu-pill active" data-mode="random" onclick="selectOfferCpuMode('random')"><span class="vote-pill-num">Random</span><span class="vote-pill-tally">L1–L10</span></button>
+                            <button type="button" class="cpu-pill" data-mode="average" onclick="selectOfferCpuMode('average')"><span class="vote-pill-num">Average</span><span class="vote-pill-tally">Target</span></button>
+                            <button type="button" class="cpu-pill" data-mode="specific" onclick="selectOfferCpuMode('specific')"><span class="vote-pill-num">Specific</span><span class="vote-pill-tally">Per CPU</span></button>
+                        </div>
+                        <div id="offerAvgLevelControls" style="display:none;">
+                            <div class="lobby-speed-row">
+                                <span class="speed-edge-label">L0</span>
+                                <input id="offerAvgLevelSlider" type="range" min="0" max="10" step="0.5" value="5" oninput="updateOfferAvgLevel(this.value)" onchange="updateOfferAvgLevel(this.value)" />
+                                <span class="speed-edge-label">L10</span>
+                            </div>
+                            <div id="offerAvgHint" class="offer-level-hint"></div>
+                        </div>
+                        <div id="offerSpecificLevelControls" style="display:none;">
+                            <div id="offerSpecificAllRow" class="offer-specific-all-row">
+                                <label for="offerSpecificAllSelect" class="offer-slot-label">All CPUs</label>
+                                <select id="offerSpecificAllSelect" class="modern-select offer-level-select" onchange="setAllOfferCpuLevels(this.value)"></select>
+                            </div>
+                            <div id="offerSpecificSlots" class="offer-specific-grid"></div>
+                        </div>
+                    </div>
+
+                    <div class="lobby-field" id="offerSpeedSection">
                         <div class="lobby-section-row">
                             <label for="offerSpeedSlider" class="field-label">CPU Turn Speed (Universal)</label>
                             <span id="offerSpeedValue" class="speed-value">1.0s</span>
@@ -338,6 +365,6 @@
         </div>
     </div>
 
-    <script src="/js/app2.js?v=34"></script>
+    <script src="/js/app2.js?v=36"></script>
 </body>
 </html>

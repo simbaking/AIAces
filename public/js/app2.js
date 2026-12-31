@@ -45,9 +45,26 @@ let myPlayerId = null;
 let currentGameId = null;
 let spectatingGameId = null;
 
+const CPU_LEVEL_LABELS = [
+    'L0 · Random',
+    'L1 · Greedy',
+    'L2 · Sandbagger',
+    'L3 · Mastermind',
+    'L4 · Deceiver',
+    'L5 · Profiler',
+    'L6 · Tactician',
+    'L7 · Counter-Meta',
+    'L8 · Chameleon',
+    'L9 · Manipulator',
+    'L10 · Nash'
+];
+
 // Offer builder state
 let offerHumans = 2;
 let offerCpus = 2;
+let offerCpuLevelMode = 'random'; // 'random' | 'average' | 'specific'
+let offerCpuAvgLevel = 5.0;
+let offerCpuSpecificLevels = [5, 5, 5, 5, 5];
 let offerSpeed = DEFAULT_GAME_SPEED;
 let offerTargetIds = []; // empty = Any / Open to All
 
@@ -73,12 +90,16 @@ let stateGeneration = 0;
 
 let pollTimerId = null;
 let pollInFlight = false;
+let latestStateRequestId = 0;
+let activeStateAbortController = null;
+let drawInFlight = false;
 let lastMoveCount = -1;
 let lastRenderedGameId = null;
 let lastRenderedMoveCount = null;
 let lastRenderedGameOver = null;
 let lastRenderedPlayerId = null;
 let lastRenderedEffectKey = null;
+let lastRenderedRenderKey = null;
 let lastRenderedLobbyKey = null;
 let lastRenderedPhase = null;
 let lobbyFeedbackTimer = null;
@@ -132,6 +153,26 @@ function scheduleSeatReposition() {
 
 window.addEventListener('resize', scheduleSeatReposition);
 window.addEventListener('orientationchange', scheduleSeatReposition);
+window.addEventListener('dragend', () => {
+    if (!isDragging) return;
+    resetDragState();
+    lastRenderedMoveCount = null;
+    lastRenderedRenderKey = null;
+    fetchGameState({ force: true });
+});
+window.addEventListener('drop', () => {
+    isDragging = false;
+});
+window.addEventListener('blur', () => {
+    if (isDragging || activeTouchDrag) {
+        resetDragState();
+    }
+});
+window.addEventListener('touchcancel', () => {
+    if (isDragging || activeTouchDrag) {
+        resetDragState();
+    }
+});
 
 function escapeHtml(value) {
     return String(value ?? '')
@@ -419,6 +460,16 @@ function cleanupTouchDrag() {
         activeTouchDrag.cardEl.classList.remove('is-touch-dragging');
     }
     activeTouchDrag = null;
+    isDragging = false;
+    const myStack = document.getElementById('myStackSlot');
+    const myDiscard = document.getElementById('myDiscardSlot');
+    if (myStack) myStack.classList.remove('drop-active-gold');
+    if (myDiscard) myDiscard.classList.remove('drop-active-orange');
+}
+
+function resetDragState() {
+    cleanupTouchDrag();
+    isDragging = false;
     const myStack = document.getElementById('myStackSlot');
     const myDiscard = document.getElementById('myDiscardSlot');
     if (myStack) myStack.classList.remove('drop-active-gold');
@@ -644,7 +695,8 @@ function attachTouchDragHandlers(cardDiv, cardIndex, imgSrc) {
                 }
             }
             lastRenderedMoveCount = null;
-            fetchGameState();
+            lastRenderedRenderKey = null;
+            fetchGameState({ force: true });
         }
     };
 
@@ -675,10 +727,11 @@ function clearBoardForLobby() {
     lastRenderedGameOver = null;
     lastRenderedPlayerId = null;
     lastRenderedEffectKey = null;
+    lastRenderedRenderKey = null;
     hasFiredConfetti = false;
     hasClosedGameOverModal = false;
-    isDragging = false;
-    cleanupTouchDrag();
+    drawInFlight = false;
+    resetDragState();
     selectedHandCardIdx = null;
     document.body.classList.remove('has-selected-card');
     const cardActionBar = document.getElementById('cardActionBar');
@@ -758,6 +811,30 @@ function getLobbyMemberForMe(lobby) {
 }
 
 // === Offer Builder Controls ===
+function formatLevelNumber(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return '5';
+    const rounded = Math.round(num * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function formatSpecificLevelsSummary(levels, compact = false) {
+    if (!Array.isArray(levels) || levels.length === 0) return '';
+    if (levels.length === 1) return `L${levels[0]}`;
+    const first = levels[0];
+    if (levels.every(l => l === first)) return `All L${first}`;
+    return compact ? `L${levels.join('/')}` : levels.map(l => `L${l}`).join(', ');
+}
+
+function buildLevelOptionsHtml(selectedVal, includePlaceholder = false) {
+    let html = includePlaceholder ? '<option value="">Set all...</option>' : '';
+    for (let i = 0; i <= 10; i++) {
+        const selected = (!includePlaceholder && Number(selectedVal) === i) ? ' selected' : '';
+        html += `<option value="${i}"${selected}>${CPU_LEVEL_LABELS[i]}</option>`;
+    }
+    return html;
+}
+
 function updateOfferBuilderUI(lobby) {
     document.querySelectorAll('#offerHumanPills .cpu-pill').forEach(btn => {
         const val = parseInt(btn.getAttribute('data-humans'), 10);
@@ -775,6 +852,91 @@ function updateOfferBuilderUI(lobby) {
         btn.classList.toggle('active', val === offerCpus);
     });
 
+    const cpuLevelSection = document.getElementById('offerCpuLevelSection');
+    if (cpuLevelSection) {
+        cpuLevelSection.style.display = offerCpus > 0 ? 'flex' : 'none';
+    }
+    const speedSection = document.getElementById('offerSpeedSection');
+    if (speedSection) {
+        speedSection.style.display = offerCpus > 0 ? 'flex' : 'none';
+    }
+
+    document.querySelectorAll('#offerCpuModePills .cpu-pill').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-mode') === offerCpuLevelMode);
+    });
+
+    const avgControls = document.getElementById('offerAvgLevelControls');
+    const specificControls = document.getElementById('offerSpecificLevelControls');
+    const levelMeta = document.getElementById('offerCpuLevelMeta');
+
+    if (avgControls) {
+        avgControls.style.display = (offerCpus > 0 && offerCpuLevelMode === 'average') ? 'block' : 'none';
+    }
+    if (specificControls) {
+        specificControls.style.display = (offerCpus > 0 && offerCpuLevelMode === 'specific') ? 'block' : 'none';
+    }
+
+    const avgSlider = document.getElementById('offerAvgLevelSlider');
+    if (avgSlider) avgSlider.value = String(offerCpuAvgLevel);
+    const avgHint = document.getElementById('offerAvgHint');
+    if (avgHint) {
+        const avgStr = formatLevelNumber(offerCpuAvgLevel);
+        avgHint.textContent = offerCpus === 1
+            ? `Single CPU set to L${Math.round(offerCpuAvgLevel)} (${CPU_LEVEL_LABELS[Math.max(0, Math.min(10, Math.round(offerCpuAvgLevel)))]}).`
+            : `Varied CPUs randomly rolled to average L${avgStr}.`;
+    }
+
+    if (offerCpus > 0 && offerCpuLevelMode === 'specific') {
+        const allRow = document.getElementById('offerSpecificAllRow');
+        const allSelect = document.getElementById('offerSpecificAllSelect');
+        if (allRow) {
+            allRow.style.display = offerCpus > 1 ? 'flex' : 'none';
+        }
+        if (allSelect && allSelect.options.length === 0) {
+            allSelect.innerHTML = buildLevelOptionsHtml(null, true);
+        }
+
+        const slotsEl = document.getElementById('offerSpecificSlots');
+        if (slotsEl) {
+            if (slotsEl.dataset.renderedCount !== String(offerCpus)) {
+                let html = '';
+                for (let i = 0; i < offerCpus; i++) {
+                    const lvl = offerCpuSpecificLevels[i];
+                    html += `<div class="offer-specific-slot">
+                        <label for="offerCpuSlot${i}" class="offer-slot-label">CPU ${i + 1}</label>
+                        <select id="offerCpuSlot${i}" class="modern-select offer-level-select" onchange="setOfferSpecificLevel(${i}, this.value)">${buildLevelOptionsHtml(lvl, false)}</select>
+                    </div>`;
+                }
+                slotsEl.innerHTML = html;
+                slotsEl.dataset.renderedCount = String(offerCpus);
+            } else {
+                for (let i = 0; i < offerCpus; i++) {
+                    const sel = document.getElementById(`offerCpuSlot${i}`);
+                    if (sel && document.activeElement !== sel) {
+                        sel.value = String(offerCpuSpecificLevels[i]);
+                    }
+                }
+            }
+            slotsEl.classList.toggle('single', offerCpus === 1);
+        }
+    }
+
+    const activeSpecific = offerCpuSpecificLevels.slice(0, offerCpus);
+    if (levelMeta) {
+        if (offerCpuLevelMode === 'average') {
+            levelMeta.textContent = `Avg L${formatLevelNumber(offerCpuAvgLevel)}`;
+        } else if (offerCpuLevelMode === 'specific') {
+            if (offerCpus === 1) {
+                levelMeta.textContent = `L${activeSpecific[0]}`;
+            } else {
+                const avg = activeSpecific.reduce((sum, v) => sum + v, 0) / activeSpecific.length;
+                levelMeta.textContent = `${formatSpecificLevelsSummary(activeSpecific, false)} · Avg ${formatLevelNumber(avg)}`;
+            }
+        } else {
+            levelMeta.textContent = 'Random (L1–L10)';
+        }
+    }
+
     const speedSlider = document.getElementById('offerSpeedSlider');
     const speedVal = document.getElementById('offerSpeedValue');
     if (speedSlider) speedSlider.value = String(offerSpeed);
@@ -783,8 +945,18 @@ function updateOfferBuilderUI(lobby) {
     const summaryPill = document.getElementById('offerSummaryPill');
     if (summaryPill) {
         const hLabel = offerHumans === 1 ? 'Solo' : `${offerHumans}P`;
-        const cLabel = offerCpus === 0 ? '0 CPUs' : `${offerCpus} CPU${offerCpus === 1 ? '' : 's'}`;
-        summaryPill.textContent = `${hLabel} + ${cLabel} · ${offerSpeed.toFixed(1)}s`;
+        if (offerCpus === 0) {
+            summaryPill.textContent = `${hLabel} · PvP`;
+        } else {
+            const cLabel = `${offerCpus} CPU${offerCpus === 1 ? '' : 's'}`;
+            let lLabel = '';
+            if (offerCpuLevelMode === 'average') {
+                lLabel = ` · Avg L${formatLevelNumber(offerCpuAvgLevel)}`;
+            } else if (offerCpuLevelMode === 'specific') {
+                lLabel = ` · ${formatSpecificLevelsSummary(activeSpecific, true)}`;
+            }
+            summaryPill.textContent = `${hLabel} + ${cLabel}${lLabel} · ${offerSpeed.toFixed(1)}s`;
+        }
     }
 
     const targetsSection = document.getElementById('offerTargetsSection');
@@ -834,6 +1006,42 @@ function selectOfferCpus(count) {
     updateOfferBuilderUI(lobby);
 }
 
+function selectOfferCpuMode(mode) {
+    if (mode !== 'random' && mode !== 'average' && mode !== 'specific') return;
+    offerCpuLevelMode = mode;
+    const lobby = window.currentGameState && window.currentGameState.lobby;
+    updateOfferBuilderUI(lobby);
+}
+
+function updateOfferAvgLevel(val) {
+    const num = parseFloat(val);
+    if (!Number.isFinite(num)) return;
+    const clamped = Math.max(0, Math.min(10, num));
+    offerCpuAvgLevel = Math.round(clamped * 2) / 2;
+    const lobby = window.currentGameState && window.currentGameState.lobby;
+    updateOfferBuilderUI(lobby);
+}
+
+function setOfferSpecificLevel(idx, val) {
+    const parsed = parseInt(val, 10);
+    if (!Number.isFinite(parsed) || idx < 0 || idx >= offerCpuSpecificLevels.length) return;
+    offerCpuSpecificLevels[idx] = Math.max(0, Math.min(10, parsed));
+    const lobby = window.currentGameState && window.currentGameState.lobby;
+    updateOfferBuilderUI(lobby);
+}
+
+function setAllOfferCpuLevels(val) {
+    if (val === '' || val === null || val === undefined) return;
+    const parsed = parseInt(val, 10);
+    if (!Number.isFinite(parsed)) return;
+    const clamped = Math.max(0, Math.min(10, parsed));
+    offerCpuSpecificLevels = [clamped, clamped, clamped, clamped, clamped];
+    const allSelect = document.getElementById('offerSpecificAllSelect');
+    if (allSelect) allSelect.value = '';
+    const lobby = window.currentGameState && window.currentGameState.lobby;
+    updateOfferBuilderUI(lobby);
+}
+
 function updateOfferSpeed(val) {
     offerSpeed = clampGameSpeed(val);
     const lobby = window.currentGameState && window.currentGameState.lobby;
@@ -864,7 +1072,15 @@ function submitGameOffer() {
         const targetsParam = offerHumans > 1 && offerTargetIds.length > 0
             ? offerTargetIds.join(',')
             : 'Any';
-        const url = `/api/offers/create?humanseats=${encodeURIComponent(offerHumans)}&cpucount=${encodeURIComponent(offerCpus)}&cpuspeed=${encodeURIComponent(offerSpeed)}&targets=${encodeURIComponent(targetsParam)}&${browserParam()}`;
+        let levelQuery = '';
+        if (offerCpus > 0) {
+            if (offerCpuLevelMode === 'average') {
+                levelQuery = `&cpuavglevel=${encodeURIComponent(offerCpuAvgLevel)}`;
+            } else if (offerCpuLevelMode === 'specific') {
+                levelQuery = `&cpulevels=${encodeURIComponent(offerCpuSpecificLevels.slice(0, offerCpus).join(','))}`;
+            }
+        }
+        const url = `/api/offers/create?humanseats=${encodeURIComponent(offerHumans)}&cpucount=${encodeURIComponent(offerCpus)}&cpuspeed=${encodeURIComponent(offerSpeed)}&targets=${encodeURIComponent(targetsParam)}${levelQuery}&${browserParam()}`;
         return fetch(url, { method: 'POST', cache: 'no-store' })
             .then(r => r.json())
             .then(res => {
@@ -879,8 +1095,7 @@ function submitGameOffer() {
                     setOfferFeedback('Offer posted! Waiting for players to accept...', true);
                 }
                 lastRenderedLobbyKey = null;
-                pollInFlight = false;
-                return fetchGameState();
+                return fetchGameState({ force: true });
             })
             .catch(() => setOfferFeedback('Network error posting offer.', false));
     };
@@ -925,8 +1140,7 @@ function acceptOffer(offerId) {
                 spectatingGameId = null;
             }
             lastRenderedLobbyKey = null;
-            pollInFlight = false;
-            return fetchGameState();
+            return fetchGameState({ force: true });
         })
         .catch(() => setOfferFeedback('Network error accepting offer.', false));
 }
@@ -944,8 +1158,7 @@ function startOfferNow(offerId) {
             }
             spectatingGameId = null;
             lastRenderedLobbyKey = null;
-            pollInFlight = false;
-            return fetchGameState();
+            return fetchGameState({ force: true });
         })
         .catch(() => {});
 }
@@ -957,8 +1170,7 @@ function leaveOffer(offerId) {
     })
         .then(() => {
             lastRenderedLobbyKey = null;
-            pollInFlight = false;
-            return fetchGameState();
+            return fetchGameState({ force: true });
         })
         .catch(() => {});
 }
@@ -970,8 +1182,7 @@ function cancelOffer(offerId) {
     })
         .then(() => {
             lastRenderedLobbyKey = null;
-            pollInFlight = false;
-            return fetchGameState();
+            return fetchGameState({ force: true });
         })
         .catch(() => {});
 }
@@ -984,16 +1195,16 @@ function watchOrRejoinGame(gameId, isParticipant) {
     }
     lastRenderedGameId = null;
     lastRenderedMoveCount = null;
-    pollInFlight = false;
-    fetchGameState();
+    lastRenderedRenderKey = null;
+    fetchGameState({ force: true });
 }
 
 function exitSpectatorMode() {
     spectatingGameId = null;
     lastRenderedPhase = null;
     lastRenderedLobbyKey = null;
-    pollInFlight = false;
-    fetchGameState();
+    lastRenderedRenderKey = null;
+    fetchGameState({ force: true });
 }
 
 function renderLobbyDashboard(state) {
@@ -1075,7 +1286,22 @@ function renderLobbyDashboard(state) {
                 const joinedNames = joined.map(j => j.name).join(', ');
                 const spdText = Number(o.cpuSpeed || 1).toFixed(1) + 's';
                 const cpuBadge = o.cpuCount === 0 ? '0 CPUs (PvP)' : `${o.cpuCount} CPU${o.cpuCount === 1 ? '' : 's'}`;
-                const levelTag = o.hasFixedLevels ? `<span class="offer-badge">Same Levels</span>` : '';
+                let levelTag = '';
+                if (o.cpuCount > 0) {
+                    if (Array.isArray(o.cpuLevels) && o.cpuLevels.length > 0) {
+                        const summary = formatSpecificLevelsSummary(o.cpuLevels, false);
+                        const avgSuffix = o.cpuLevels.length > 1 && !o.cpuLevels.every(l => l === o.cpuLevels[0])
+                            ? ` (Avg ${formatLevelNumber(o.cpuLevels.reduce((a, b) => a + b, 0) / o.cpuLevels.length)})`
+                            : '';
+                        levelTag = `<span class="offer-badge level">${escapeHtml(summary + avgSuffix)}</span>`;
+                    } else if (o.cpuAvgLevel !== null && o.cpuAvgLevel !== undefined) {
+                        levelTag = `<span class="offer-badge level">Avg L${escapeHtml(formatLevelNumber(Number(o.cpuAvgLevel)))}</span>`;
+                    } else if (o.hasFixedLevels) {
+                        levelTag = `<span class="offer-badge level">Same Levels</span>`;
+                    } else {
+                        levelTag = `<span class="offer-badge">Random Lvls</span>`;
+                    }
+                }
                 const privateTag = isPrivate
                     ? `<span class="offer-badge private">Invite: ${escapeHtml(invitedNames.join(', ') || 'Group')}</span>`
                     : '';
@@ -1132,7 +1358,14 @@ function renderLobbyDashboard(state) {
         } else {
             gamesList.innerHTML = activeGames.map(g => {
                 const names = Array.isArray(g.playerNames) ? g.playerNames.join(', ') : '';
-                const cpuText = g.cpuCount > 0 ? ` + ${g.cpuCount} CPU${g.cpuCount === 1 ? '' : 's'} (${Number(g.gameSpeed).toFixed(1)}s)` : ' (PvP)';
+                let cpuText = ' (PvP)';
+                if (g.cpuCount > 0) {
+                    const spdText = `${Number(g.gameSpeed).toFixed(1)}s`;
+                    const lvlText = (Array.isArray(g.cpuLevels) && g.cpuLevels.length > 0)
+                        ? `${formatSpecificLevelsSummary(g.cpuLevels, false)} · `
+                        : '';
+                    cpuText = ` + ${g.cpuCount} CPU${g.cpuCount === 1 ? '' : 's'} (${lvlText}${spdText})`;
+                }
                 const btnLabel = g.isParticipant ? 'Rejoin &rarr;' : 'Watch Live &rarr;';
                 const btnClass = g.isParticipant ? 'btn-accent' : 'btn-cool';
                 return `<div class="active-game-row">
@@ -1170,8 +1403,7 @@ function joinLobby(customName) {
             }
             setLobbyFeedback('Registered in lobby!', true);
             lastRenderedLobbyKey = null;
-            pollInFlight = false;
-            return fetchGameState().then(() => true);
+            return fetchGameState({ force: true }).then(() => true);
         })
         .catch(() => {
             setLobbyFeedback('Could not reach server.', false);
@@ -1191,8 +1423,7 @@ function leaveLobby(targetId) {
                 setLobbyFeedback(res.error || 'Could not remove player.', false);
             }
             lastRenderedLobbyKey = null;
-            pollInFlight = false;
-            return fetchGameState();
+            return fetchGameState({ force: true });
         })
         .catch(() => {});
 }
@@ -1206,8 +1437,7 @@ function resetLobby() {
             lastRenderedLobbyKey = null;
             setLobbyFeedback('Lobby reset.', true);
             setOfferFeedback('', true);
-            pollInFlight = false;
-            return fetchGameState();
+            return fetchGameState({ force: true });
         })
         .catch(() => {});
 }
@@ -1321,8 +1551,8 @@ function nextMove() {
 function goLive() {
     isViewingHistory = false;
     lastRenderedMoveCount = null;
-    pollInFlight = false;
-    fetchGameState();
+    lastRenderedRenderKey = null;
+    fetchGameState({ force: true });
 }
 
 function nextPollDelayMs(state) {
@@ -1343,17 +1573,34 @@ function scheduleNextPoll(state) {
     }, nextPollDelayMs(state));
 }
 
-function fetchGameState() {
-    if (pollInFlight) return Promise.resolve();
+function fetchGameState(options = {}) {
+    const force = Boolean(options && options.force);
+    if (pollInFlight && !force) return Promise.resolve();
+    if (force && activeStateAbortController) {
+        try {
+            activeStateAbortController.abort();
+        } catch (e) {
+            // Ignore abort errors on superseded polls
+        }
+    }
+    const reqId = ++latestStateRequestId;
     pollInFlight = true;
     const gen = stateGeneration;
     const reqGameId = spectatingGameId || '';
     const url = `/api/state?${browserParam()}${reqGameId ? '&gameid=' + encodeURIComponent(reqGameId) : ''}&t=${Date.now()}`;
+    const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    activeStateAbortController = controller;
+    const timeoutId = controller ? setTimeout(() => {
+        try { controller.abort(); } catch (e) {}
+    }, 10000) : null;
 
-    return fetch(url, { cache: 'no-store' })
+    return fetch(url, {
+        cache: 'no-store',
+        signal: controller ? controller.signal : undefined
+    })
         .then(response => response.json())
         .then(data => {
-            if (gen !== stateGeneration) return;
+            if (gen !== stateGeneration || reqId !== latestStateRequestId) return;
             setConnectionStatus(true);
 
             // Auto-switch from spectating into our own newly launched game
@@ -1364,8 +1611,7 @@ function fetchGameState() {
                 data.lobby.yourActiveGameId !== spectatingGameId
             ) {
                 spectatingGameId = null;
-                pollInFlight = false;
-                return fetchGameState();
+                return fetchGameState({ force: true });
             }
 
             window.currentGameState = data;
@@ -1389,6 +1635,7 @@ function fetchGameState() {
                 lastRenderedGameId = currentGameId;
                 lastRenderedLobbyKey = null;
                 lastRenderedMoveCount = null;
+                lastRenderedRenderKey = null;
                 hasFiredConfetti = false;
                 hasClosedGameOverModal = false;
             }
@@ -1404,15 +1651,20 @@ function fetchGameState() {
             }
         })
         .catch(err => {
-            if (gen !== stateGeneration) return;
+            if (gen !== stateGeneration || reqId !== latestStateRequestId) return;
+            if (err && err.name === 'AbortError' && reqId !== latestStateRequestId) return;
             console.error('Failed to fetch state:', err);
             setConnectionStatus(false);
             const msg = document.getElementById('gameMessage');
             if (msg) msg.textContent = 'Reconnecting to server...';
         })
         .finally(() => {
-            pollInFlight = false;
-            scheduleNextPoll(window.currentGameState);
+            if (timeoutId !== null) clearTimeout(timeoutId);
+            if (reqId === latestStateRequestId) {
+                pollInFlight = false;
+                activeStateAbortController = null;
+                scheduleNextPoll(window.currentGameState);
+            }
         });
 }
 
@@ -1421,10 +1673,13 @@ function playAgain(keepLevels = false) {
     if (gameOverModal) gameOverModal.style.display = 'none';
     stateGeneration++;
     isViewingHistory = false;
+    drawInFlight = false;
+    resetDragState();
     gameHistory = [];
     historyIndex = 0;
     lastMoveCount = -1;
     lastRenderedMoveCount = null;
+    lastRenderedRenderKey = null;
     hasFiredConfetti = false;
     hasClosedGameOverModal = false;
 
@@ -1439,16 +1694,18 @@ function playAgain(keepLevels = false) {
                 currentGameId = null;
                 lastRenderedPhase = null;
                 lastRenderedLobbyKey = null;
+                lastRenderedRenderKey = null;
                 setOfferFeedback('Rematch offer posted for your group!', true);
             } else if (res && res.gameStarted) {
                 spectatingGameId = null;
+                if (res.gameId) {
+                    currentGameId = res.gameId;
+                }
             }
-            pollInFlight = false;
-            return fetchGameState();
+            return fetchGameState({ force: true });
         })
         .catch(() => {
-            pollInFlight = false;
-            fetchGameState();
+            fetchGameState({ force: true });
         });
 }
 
@@ -1465,17 +1722,18 @@ function quitGame() {
     }
     stateGeneration++;
     spectatingGameId = null;
+    drawInFlight = false;
+    resetDragState();
     lastRenderedPhase = null;
     lastRenderedLobbyKey = null;
+    lastRenderedRenderKey = null;
     fetch(`/api/game/leave?${browserParam()}${gameParam()}`, { method: 'POST', cache: 'no-store' })
         .then(() => {
             currentGameId = null;
-            pollInFlight = false;
-            return fetchGameState();
+            return fetchGameState({ force: true });
         })
         .catch(() => {
-            pollInFlight = false;
-            fetchGameState();
+            fetchGameState({ force: true });
         });
 }
 
@@ -1511,13 +1769,22 @@ function renderGame(state, options = {}) {
     }
 
     // Flicker-free check
-    if (
-        !force &&
-        state.moveCount === lastRenderedMoveCount &&
-        Boolean(state.gameOver) === lastRenderedGameOver &&
-        myPlayerId === lastRenderedPlayerId &&
-        effectKey === lastRenderedEffectKey
-    ) {
+    const playersListForKey = Array.isArray(state.players) ? state.players : [];
+    const me = myPlayerId ? playersListForKey.find(p => p.id === myPlayerId) : null;
+    const renderKey = JSON.stringify({
+        gameId: state.gameId || currentGameId,
+        moveCount: state.moveCount,
+        gameOver: Boolean(state.gameOver),
+        myPlayerId,
+        currentPlayerIndex: state.currentPlayerIndex,
+        drawPileSize: state.drawPileSize,
+        gameMessage: state.gameMessage || '',
+        effectKey,
+        hasDrawn: me ? Boolean(me.hasDrawn) : null,
+        handLen: (me && Array.isArray(me.hand)) ? me.hand.length : 0
+    });
+
+    if (!force && renderKey === lastRenderedRenderKey) {
         return;
     }
 
@@ -1525,6 +1792,7 @@ function renderGame(state, options = {}) {
     lastRenderedGameOver = Boolean(state.gameOver);
     lastRenderedPlayerId = myPlayerId;
     lastRenderedEffectKey = effectKey;
+    lastRenderedRenderKey = renderKey;
 
     if (!isHistoryFrame && state.moveCount !== lastMoveCount) {
         selectedHandCardIdx = null;
@@ -1603,9 +1871,8 @@ function renderGame(state, options = {}) {
         document.getElementById('effectModal').style.display = 'none';
     }
 
-    const players = Array.isArray(state.players) ? state.players : [];
+    const players = playersListForKey;
     const currentPlayer = players[state.currentPlayerIndex];
-    const me = myPlayerId ? players.find(p => p.id === myPlayerId) : null;
     const isMyTurn = Boolean(currentPlayer && myPlayerId && currentPlayer.id === myPlayerId);
 
     const turnInd = document.getElementById('turnIndicator');
@@ -1694,6 +1961,7 @@ function renderGame(state, options = {}) {
             };
             stackDiv.ondrop = (e) => {
                 e.preventDefault();
+                isDragging = false;
                 stackDiv.classList.remove('drop-active-gold');
                 const cardIndex = e.dataTransfer.getData('text/plain');
                 if (cardIndex !== '') {
@@ -1750,6 +2018,7 @@ function renderGame(state, options = {}) {
             };
             discardDiv.ondrop = (e) => {
                 e.preventDefault();
+                isDragging = false;
                 discardDiv.classList.remove('drop-active-orange');
                 const cardIndex = e.dataTransfer.getData('text/plain');
                 if (cardIndex !== '') {
@@ -1814,8 +2083,13 @@ function renderGame(state, options = {}) {
                 innerContainer.appendChild(img);
                 cardDiv.appendChild(innerContainer);
 
-                cardDiv.draggable = !isViewingHistory && !isHistoryFrame;
+                const canDragCard = canActOnHandCards(state, isHistoryFrame);
+                cardDiv.draggable = canDragCard;
                 cardDiv.ondragstart = (e) => {
+                    if (!canActOnHandCards(window.currentGameState, false)) {
+                        e.preventDefault();
+                        return;
+                    }
                     e.dataTransfer.setData('text/plain', cardIndex);
                     e.dataTransfer.effectAllowed = 'move';
                     isDragging = true;
@@ -1823,7 +2097,8 @@ function renderGame(state, options = {}) {
                 cardDiv.ondragend = () => {
                     isDragging = false;
                     lastRenderedMoveCount = null;
-                    fetchGameState();
+                    lastRenderedRenderKey = null;
+                    fetchGameState({ force: true });
                 };
 
                 cardDiv.onclick = (e) => {
@@ -1874,18 +2149,35 @@ function renderGame(state, options = {}) {
 }
 
 function drawCard() {
-    if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    const playerId = myPlayerId || (window.currentGameState && window.currentGameState.yourPlayerId) || null;
+    const gameId = currentGameId || (window.currentGameState && window.currentGameState.gameId) || null;
+    if (isViewingHistory || drawInFlight || !playerId || !gameId) return;
+    resetDragState();
     clearSelectedHandCard();
-    fetch(`/api/draw?player=${encodeURIComponent(myPlayerId)}&${browserParam()}${gameParam()}`, { method: 'POST', cache: 'no-store' })
+    drawInFlight = true;
+    fetch(`/api/draw?player=${encodeURIComponent(playerId)}&${browserParam()}${gameParam(gameId)}`, {
+        method: 'POST',
+        cache: 'no-store'
+    })
+        .then(r => r.json().catch(() => null))
         .then(() => {
             lastRenderedMoveCount = null;
-            pollInFlight = false;
-            return fetchGameState();
+            lastRenderedRenderKey = null;
+            return fetchGameState({ force: true });
+        })
+        .catch(() => {
+            lastRenderedMoveCount = null;
+            lastRenderedRenderKey = null;
+            return fetchGameState({ force: true });
+        })
+        .finally(() => {
+            drawInFlight = false;
         });
 }
 
 function playCard(cardIndex) {
     if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    resetDragState();
     clearSelectedHandCard();
 
     const state = window.currentGameState;
@@ -1906,8 +2198,8 @@ function playCard(cardIndex) {
     })
         .then(() => {
             lastRenderedMoveCount = null;
-            pollInFlight = false;
-            return fetchGameState();
+            lastRenderedRenderKey = null;
+            return fetchGameState({ force: true });
         });
 }
 
@@ -1915,14 +2207,15 @@ function playJoker(cardIndex, jokerVal) {
     const modal = document.getElementById('jokerModal');
     if (modal) modal.style.display = 'none';
     if (!myPlayerId || !currentGameId) return;
+    resetDragState();
     fetch(`/api/play?player=${encodeURIComponent(myPlayerId)}&cardidx=${encodeURIComponent(cardIndex)}&jokerval=${encodeURIComponent(jokerVal)}&${browserParam()}${gameParam()}`, {
         method: 'POST',
         cache: 'no-store'
     })
         .then(() => {
             lastRenderedMoveCount = null;
-            pollInFlight = false;
-            return fetchGameState();
+            lastRenderedRenderKey = null;
+            return fetchGameState({ force: true });
         });
 }
 
@@ -1989,6 +2282,7 @@ function showJokerModal(cardIndex) {
 
 function discardCard(cardIndex) {
     if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    resetDragState();
     clearSelectedHandCard();
     fetch(`/api/discard?player=${encodeURIComponent(myPlayerId)}&cardidx=${encodeURIComponent(cardIndex)}&${browserParam()}${gameParam()}`, {
         method: 'POST',
@@ -1996,13 +2290,14 @@ function discardCard(cardIndex) {
     })
         .then(() => {
             lastRenderedMoveCount = null;
-            pollInFlight = false;
-            return fetchGameState();
+            lastRenderedRenderKey = null;
+            return fetchGameState({ force: true });
         });
 }
 
 function skipTurn() {
     if (isViewingHistory || !myPlayerId || !currentGameId) return;
+    resetDragState();
     clearSelectedHandCard();
     fetch(`/api/skip?player=${encodeURIComponent(myPlayerId)}&${browserParam()}${gameParam()}`, {
         method: 'POST',
@@ -2010,8 +2305,8 @@ function skipTurn() {
     })
         .then(() => {
             lastRenderedMoveCount = null;
-            pollInFlight = false;
-            return fetchGameState();
+            lastRenderedRenderKey = null;
+            return fetchGameState({ force: true });
         });
 }
 
@@ -2029,8 +2324,7 @@ function closeGameOverModal() {
 
 document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
-        pollInFlight = false;
-        fetchGameState();
+        fetchGameState({ force: true });
     }
 });
 
@@ -2187,6 +2481,7 @@ function renderQueenModalContent(state) {
 
 function resolveEffect(payload) {
     if (!myPlayerId || !currentGameId) return;
+    resetDragState();
     document.getElementById('effectModal').style.display = 'none';
     queenSelectionState.moveCount = null;
     queenSelectionState.step = 'pick';
@@ -2198,8 +2493,8 @@ function resolveEffect(payload) {
         body: JSON.stringify({ player: myPlayerId, browserId: MY_BROWSER_ID, gameId: currentGameId, ...payload })
     }).then(() => {
         lastRenderedMoveCount = null;
-        pollInFlight = false;
-        return fetchGameState();
+        lastRenderedRenderKey = null;
+        return fetchGameState({ force: true });
     });
 }
 

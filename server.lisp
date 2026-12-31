@@ -47,12 +47,14 @@
    (cpu-count :initarg :cpu-count :initform 2 :accessor offer-cpu-count)
    (cpu-speed :initarg :cpu-speed :initform 1.0d0 :accessor offer-cpu-speed)
    (cpu-levels :initarg :cpu-levels :initform nil :accessor offer-cpu-levels)
+   (cpu-avg-level :initarg :cpu-avg-level :initform nil :accessor offer-cpu-avg-level)
    (target-ids :initarg :target-ids :initform nil :accessor offer-target-ids)
    (created-at :initarg :created-at :initform (get-universal-time) :accessor offer-created-at)))
 
 (defclass game-state ()
   ((id :initarg :id :initform "game_1" :accessor game-id)
    (speed :initarg :speed :initform 1.0d0 :accessor game-speed)
+   (cpu-avg-level :initarg :cpu-avg-level :initform nil :accessor game-cpu-avg-level)
    (last-step-time :initform (get-internal-real-time) :accessor game-last-step-time)
    (history :initform (make-array 0 :adjustable t :fill-pointer 0) :accessor game-history)
    (created-at :initarg :created-at :initform (get-universal-time) :accessor game-created-at)
@@ -120,6 +122,8 @@
 (defconstant +max-human-seats+ 6)
 (defconstant +min-cpu-count+ 0)
 (defconstant +max-cpu-count+ 5)
+(defconstant +min-cpu-level+ 0)
+(defconstant +max-cpu-level+ 10)
 (defconstant +online-timeout-seconds+ 15)
 (defconstant +finished-game-ttl-seconds+ 600)
 
@@ -159,6 +163,95 @@
     (if parsed
         (max min-v (min max-v parsed))
         default)))
+
+(defun clamp-cpu-level (n)
+  (max +min-cpu-level+ (min +max-cpu-level+ n)))
+
+(defun parse-cpu-levels-param (cpu-levels-str &optional max-count)
+  (when (non-empty-string-p cpu-levels-str)
+    (let ((parsed (loop for part in (split-comma-list cpu-levels-str)
+                        for n = (ignore-errors (parse-integer part :junk-allowed t))
+                        when n collect (clamp-cpu-level n))))
+      (when parsed
+        (if (and max-count (> max-count 0) (> (length parsed) max-count))
+            (subseq parsed 0 max-count)
+            parsed)))))
+
+(defun parse-avg-level (val-str)
+  (let ((raw (cond
+               ((realp val-str) (float val-str 1.0d0))
+               ((and val-str (stringp val-str) (> (length (trim-string val-str)) 0))
+                (let ((*read-eval* nil))
+                  (ignore-errors
+                    (let ((val (read-from-string (trim-string val-str))))
+                      (when (realp val)
+                        (float val 1.0d0))))))
+               (t nil))))
+    (when raw
+      (let ((clamped (max (float +min-cpu-level+ 1.0d0)
+                          (min (float +max-cpu-level+ 1.0d0) raw))))
+        (float (/ (round (* clamped 10.0d0)) 10.0d0) 1.0d0)))))
+
+(defun format-avg-level (avg)
+  (let* ((rounded (/ (round (* (float avg 1.0d0) 10.0d0)) 10.0d0))
+         (as-int (floor rounded)))
+    (if (= rounded as-int)
+        (format nil "~D" as-int)
+        (format nil "~,1F" (float rounded 1.0d0)))))
+
+(defun format-cpu-level-note (cpus cpu-levels cpu-avg-level)
+  (cond
+    ((<= cpus 0) "")
+    (cpu-levels
+     (let ((first-lvl (first cpu-levels)))
+       (if (and (> (length cpu-levels) 1)
+                (every (lambda (l) (= l first-lvl)) cpu-levels))
+           (format nil ", All L~D" first-lvl)
+           (format nil ", ~{L~D~^/~}" cpu-levels))))
+    (cpu-avg-level
+     (format nil ", Avg L~A" (format-avg-level cpu-avg-level)))
+    (t "")))
+
+(defun generate-cpu-levels-for-average (count avg)
+  (when (<= count 0)
+    (return-from generate-cpu-levels-for-average nil))
+  (let ((clamped-avg (max (float +min-cpu-level+ 1.0d0)
+                          (min (float +max-cpu-level+ 1.0d0) (float avg 1.0d0)))))
+    (when (= count 1)
+      (return-from generate-cpu-levels-for-average
+        (list (clamp-cpu-level (floor (+ clamped-avg 0.5d0))))))
+    (let* ((target-sum (max (* count +min-cpu-level+)
+                            (min (* count +max-cpu-level+)
+                                 (floor (+ (* clamped-avg count) 0.5d0)))))
+           (spread 3)
+           (low (max +min-cpu-level+ (- (floor clamped-avg) spread)))
+           (high (min +max-cpu-level+ (+ (ceiling clamped-avg) spread)))
+           (range (1+ (- high low)))
+           (lvls (make-array count))
+           (cur-sum 0))
+      (dotimes (i count)
+        (let ((v (+ low (random range))))
+          (setf (aref lvls i) v)
+          (incf cur-sum v)))
+      (loop while (< cur-sum target-sum) do
+        (let ((cands (or (loop for i from 0 below count
+                               when (< (aref lvls i) high) collect i)
+                         (loop for i from 0 below count
+                               when (< (aref lvls i) +max-cpu-level+) collect i))))
+          (when (null cands) (return))
+          (let ((idx (nth (random (length cands)) cands)))
+            (incf (aref lvls idx))
+            (incf cur-sum))))
+      (loop while (> cur-sum target-sum) do
+        (let ((cands (or (loop for i from 0 below count
+                               when (> (aref lvls i) low) collect i)
+                         (loop for i from 0 below count
+                               when (> (aref lvls i) +min-cpu-level+) collect i))))
+          (when (null cands) (return))
+          (let ((idx (nth (random (length cands)) cands)))
+            (decf (aref lvls idx))
+            (decf cur-sum))))
+      (alexandria:shuffle (coerce lvls 'list)))))
 
 (defun is-online-p (last-seen)
   (and (numberp last-seen)
@@ -421,6 +514,8 @@
       (encode-object-member "cpuCount" (offer-cpu-count offer) stream)
       (encode-object-member "cpuSpeed" (offer-cpu-speed offer) stream)
       (encode-object-member "hasFixedLevels" (json-bool (offer-cpu-levels offer)) stream)
+      (encode-object-member "cpuLevels" (json-array-or-empty (offer-cpu-levels offer)) stream)
+      (encode-object-member "cpuAvgLevel" (offer-cpu-avg-level offer) stream)
       (as-object-member ("targets" stream)
         (with-array (stream)
           (dolist (m targets)
@@ -436,7 +531,8 @@
 (defun encode-active-game-summary-json (game viewer-browser-id stream)
   (let* ((players (game-players game))
          (human-players (remove-if-not #'player-is-pc players))
-         (cpu-count (count-if-not #'player-is-pc players))
+         (cpu-players (remove-if #'player-is-pc players))
+         (cpu-count (length cpu-players))
          (cur-p (nth (game-current-player-idx game) players))
          (is-participant (not (null (viewer-player-id-in-game game viewer-browser-id)))))
     (with-object (stream)
@@ -444,6 +540,8 @@
       (encode-object-member "playerNames" (json-array-or-empty (mapcar #'player-name human-players)) stream)
       (encode-object-member "humanCount" (length human-players) stream)
       (encode-object-member "cpuCount" cpu-count stream)
+      (encode-object-member "cpuLevels" (json-array-or-empty (mapcar #'player-k-level cpu-players)) stream)
+      (encode-object-member "cpuAvgLevel" (game-cpu-avg-level game) stream)
       (encode-object-member "gameSpeed" (game-speed game) stream)
       (encode-object-member "currentTurnName" (if cur-p (player-name cur-p) "") stream)
       (encode-object-member "moveCount" (game-move-count game) stream)
@@ -596,10 +694,11 @@
     (replenish-deck state))
   (pop (game-deck state)))
 
-(defun init-game (humans-or-name cpu-count &key (game-id "game_1") (game-speed 1.0d0) cpu-levels start-note)
+(defun init-game (humans-or-name cpu-count &key (game-id "game_1") (game-speed 1.0d0) cpu-levels cpu-avg-level start-note)
   (let* ((state (make-instance 'game-state
                                :id game-id
                                :speed (or (parse-speed-seconds game-speed) 1.0d0)
+                               :cpu-avg-level cpu-avg-level
                                :created-at (get-universal-time)))
          (human-players
            (cond
@@ -633,10 +732,26 @@
          (actual-cpu-count (if (and (<= (length human-players) 1) (= actual-cpu-count 0))
                                1
                                actual-cpu-count))
+         (resolved-levels
+           (cond
+             (cpu-levels
+              (let ((clamped (loop for l in cpu-levels
+                                   when (integerp l) collect (clamp-cpu-level l))))
+                (if (and cpu-avg-level (< (length clamped) actual-cpu-count))
+                    (append clamped (generate-cpu-levels-for-average
+                                     (- actual-cpu-count (length clamped))
+                                     cpu-avg-level))
+                    clamped)))
+             (cpu-avg-level
+              (generate-cpu-levels-for-average actual-cpu-count cpu-avg-level))
+             (t nil)))
          (cpu-players
            (loop for i from 0 below actual-cpu-count
                  for cpu-idx = (1+ i)
-                 for lvl = (or (nth i cpu-levels) (1+ (random 10)))
+                 for explicit = (nth i resolved-levels)
+                 for lvl = (if (integerp explicit)
+                               (clamp-cpu-level explicit)
+                               (1+ (random 10)))
                  for cpu-name = (format nil "CPU ~A (L~A)" cpu-idx lvl)
                  collect (make-instance 'player
                                         :id (format nil "cpu~A" cpu-idx)
@@ -688,12 +803,13 @@
     (save-history state)
     state))
 
-(defun create-and-register-game (humans cpu-count cpu-speed &key cpu-levels start-note)
+(defun create-and-register-game (humans cpu-count cpu-speed &key cpu-levels cpu-avg-level start-note)
   (let* ((gid (format nil "game_~A" *next-game-id*))
          (state (init-game humans cpu-count
                            :game-id gid
                            :game-speed cpu-speed
                            :cpu-levels cpu-levels
+                           :cpu-avg-level cpu-avg-level
                            :start-note start-note)))
     (incf *next-game-id*)
     (setf (gethash gid *games*) state)
@@ -2074,7 +2190,7 @@
           (as-object-member ("lobby" stream)
             (encode-lobby-json browserId stream)))))))
 
-(define-easy-handler (api-offers-create :uri "/api/offers/create") (browserId humanSeats cpuCount cpuSpeed targets cpuLevels)
+(define-easy-handler (api-offers-create :uri "/api/offers/create") (browserId humanSeats cpuCount cpuSpeed targets cpuLevels cpuAvgLevel)
   (setf (content-type*) "application/json")
   (setf (header-out :cache-control) "no-store")
   (let ((browserId (or browserId (req-param "browserId")))
@@ -2082,7 +2198,8 @@
         (cpuCount (or cpuCount (req-param "cpuCount")))
         (cpuSpeed (or cpuSpeed (req-param "cpuSpeed")))
         (targets (or targets (req-param "targets")))
-        (cpuLevels (or cpuLevels (req-param "cpuLevels"))))
+        (cpuLevels (or cpuLevels (req-param "cpuLevels")))
+        (cpuAvgLevel (or cpuAvgLevel (req-param "cpuAvgLevel"))))
     (bt:with-lock-held (*game-lock*)
       (touch-browser-presence browserId)
       (let ((caller (find-lobby-member-by-browser browserId)))
@@ -2096,10 +2213,8 @@
                   (raw-cpus (parse-int-clamped cpuCount +min-cpu-count+ +max-cpu-count+ 2))
                   (cpus (if (and (= seats 1) (= raw-cpus 0)) 1 raw-cpus))
                   (spd (or (parse-speed-seconds cpuSpeed) 1.0d0))
-                  (levels (when (non-empty-string-p cpuLevels)
-                            (loop for part in (split-comma-list cpuLevels)
-                                  for n = (ignore-errors (parse-integer part :junk-allowed t))
-                                  when n collect n)))
+                  (levels (when (> cpus 0) (parse-cpu-levels-param cpuLevels cpus)))
+                  (avg-level (when (and (> cpus 0) (null levels)) (parse-avg-level cpuAvgLevel)))
                   (raw-targets (split-comma-list targets))
                   (target-ids
                     (when (and raw-targets
@@ -2117,7 +2232,10 @@
                                cpus
                                spd
                                :cpu-levels levels
-                               :start-note (format nil "Solo game (~A CPU~P, ~,1Fs speed). " cpus cpus spd))))
+                               :cpu-avg-level avg-level
+                               :start-note (format nil "Solo game (~A CPU~P, ~,1Fs speed~A). "
+                                                   cpus cpus spd
+                                                   (format-cpu-level-note cpus levels avg-level)))))
                    (with-output-to-string (stream)
                      (with-object (stream)
                        (encode-object-member "status" "ok" stream)
@@ -2131,6 +2249,7 @@
                                              :cpu-count cpus
                                              :cpu-speed spd
                                              :cpu-levels levels
+                                             :cpu-avg-level avg-level
                                              :target-ids target-ids)))
                    (incf *next-offer-id*)
                    (push offer *game-offers*)
@@ -2180,14 +2299,18 @@
              (if (>= (length joined-members) (offer-human-seats offer))
                  (let* ((cpus (offer-cpu-count offer))
                         (spd (offer-cpu-speed offer))
-                        (lvls (offer-cpu-levels offer)))
+                        (lvls (offer-cpu-levels offer))
+                        (avg-lvl (offer-cpu-avg-level offer)))
                    (setf *game-offers* (remove offer *game-offers* :test #'eq))
                    (let ((state (create-and-register-game
                                  joined-members
                                  cpus
                                  spd
                                  :cpu-levels lvls
-                                 :start-note (format nil "Offer accepted (~A CPU~P, ~,1Fs speed). " cpus cpus spd))))
+                                 :cpu-avg-level avg-lvl
+                                 :start-note (format nil "Offer accepted (~A CPU~P, ~,1Fs speed~A). "
+                                                     cpus cpus spd
+                                                     (format-cpu-level-note cpus lvls avg-lvl)))))
                      (with-output-to-string (stream)
                        (with-object (stream)
                          (encode-object-member "status" "ok" stream)
@@ -2223,14 +2346,18 @@
                  (json-error-response "not-enough-players" "Need at least 2 human players to start this offer.")
                  (let ((cpus (offer-cpu-count offer))
                        (spd (offer-cpu-speed offer))
-                       (lvls (offer-cpu-levels offer)))
+                       (lvls (offer-cpu-levels offer))
+                       (avg-lvl (offer-cpu-avg-level offer)))
                    (setf *game-offers* (remove offer *game-offers* :test #'eq))
                    (let ((state (create-and-register-game
                                  joined-members
                                  cpus
                                  spd
                                  :cpu-levels lvls
-                                 :start-note (format nil "Started early (~A CPU~P, ~,1Fs speed). " cpus cpus spd))))
+                                 :cpu-avg-level avg-lvl
+                                 :start-note (format nil "Started early (~A CPU~P, ~,1Fs speed~A). "
+                                                     cpus cpus spd
+                                                     (format-cpu-level-note cpus lvls avg-lvl)))))
                      (with-output-to-string (stream)
                        (with-object (stream)
                          (encode-object-member "status" "ok" stream)
@@ -2561,20 +2688,19 @@
                     (as-array-member (stream)
                       (encode-snapshot-object-for-viewer snap viewer-id reveal-all stream :game-obj game)))))))))))
 
-(define-easy-handler (api-start :uri "/api/start") (playerName cpuCount cpuSpeed cpuLevels browserId)
+(define-easy-handler (api-start :uri "/api/start") (playerName cpuCount cpuSpeed cpuLevels cpuAvgLevel browserId)
   (setf (content-type*) "application/json")
   (setf (header-out :cache-control) "no-store")
   (let ((playerName (or playerName (req-param "playerName")))
         (cpuCount (or cpuCount (req-param "cpuCount")))
         (cpuSpeed (or cpuSpeed (req-param "cpuSpeed")))
         (cpuLevels (or cpuLevels (req-param "cpuLevels")))
+        (cpuAvgLevel (or cpuAvgLevel (req-param "cpuAvgLevel")))
         (browserId (or browserId (req-param "browserId"))))
     (bt:with-lock-held (*game-lock*)
-      (let* ((levels (when (non-empty-string-p cpuLevels)
-                       (loop for part in (split-comma-list cpuLevels)
-                             for n = (ignore-errors (parse-integer part :junk-allowed t))
-                             when n collect n)))
-             (cpus (parse-int-clamped cpuCount 1 +max-cpu-count+ 2))
+      (let* ((cpus (parse-int-clamped cpuCount 1 +max-cpu-count+ 2))
+             (levels (parse-cpu-levels-param cpuLevels cpus))
+             (avg-level (when (null levels) (parse-avg-level cpuAvgLevel)))
              (spd (or (parse-speed-seconds cpuSpeed) 1.0d0))
              (name (if (non-empty-string-p playerName) (trim-string playerName) "Player 1")))
         (if (non-empty-string-p browserId)
@@ -2582,12 +2708,12 @@
                 (upsert-lobby-member name browserId)
               (when err
                 (return-from api-start (json-error-response "lobby-join-failed" err)))
-              (let ((state (create-and-register-game (list member) cpus spd :cpu-levels levels)))
+              (let ((state (create-and-register-game (list member) cpus spd :cpu-levels levels :cpu-avg-level avg-level)))
                 (with-output-to-string (stream)
                   (with-object (stream)
                     (encode-object-member "status" "ok" stream)
                     (encode-object-member "gameId" (game-id state) stream)))))
-            (let ((state (create-and-register-game name cpus spd :cpu-levels levels)))
+            (let ((state (create-and-register-game name cpus spd :cpu-levels levels :cpu-avg-level avg-level)))
               (with-output-to-string (stream)
                 (with-object (stream)
                   (encode-object-member "status" "ok" stream)
@@ -2609,6 +2735,7 @@
             (let* ((prev-cpus (remove-if #'player-is-pc (game-players game)))
                    (prev-humans (remove-if-not #'player-is-pc (game-players game)))
                    (spd (game-speed game))
+                   (prev-avg (game-cpu-avg-level game))
                    (lvls (when preserve (mapcar #'player-k-level prev-cpus)))
                    (cpu-count (length prev-cpus)))
               (if (<= (length prev-humans) 1)
@@ -2618,10 +2745,12 @@
                                      (max 1 cpu-count)
                                      spd
                                      :cpu-levels lvls
+                                     :cpu-avg-level prev-avg
                                      :start-note (if preserve
                                                      "Rematch with same CPU levels. "
-                                                     (format nil "Rematch (~A CPU~P, ~,1Fs speed). "
-                                                             (max 1 cpu-count) (max 1 cpu-count) spd)))))
+                                                     (format nil "Rematch (~A CPU~P, ~,1Fs speed~A). "
+                                                             (max 1 cpu-count) (max 1 cpu-count) spd
+                                                             (format-cpu-level-note (max 1 cpu-count) lvls prev-avg))))))
                     (with-output-to-string (stream)
                       (with-object (stream)
                         (encode-object-member "status" "ok" stream)
@@ -2643,6 +2772,7 @@
                                                      :cpu-count cpu-count
                                                      :cpu-speed spd
                                                      :cpu-levels lvls
+                                                     :cpu-avg-level prev-avg
                                                      :target-ids (when (> (length target-ids) 1) target-ids))))
                           (incf *next-offer-id*)
                           (push offer *game-offers*)
