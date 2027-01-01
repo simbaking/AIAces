@@ -1,7 +1,8 @@
-(ql:quickload :hunchentoot)
-(ql:quickload :cl-json)
-(ql:quickload :alexandria)
-(ql:quickload :bordeaux-threads)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (ql:quickload :hunchentoot)
+  (ql:quickload :cl-json)
+  (ql:quickload :alexandria)
+  (ql:quickload :bordeaux-threads))
 
 (defpackage :aces-game
   (:use :cl :hunchentoot :cl-json :alexandria))
@@ -12,10 +13,33 @@
 
 (defclass card ()
   ((suit :initarg :suit :accessor card-suit)
-   (rank :initarg :rank :accessor card-rank)))
+   (rank :initarg :rank :accessor card-rank)
+   (joker-as :initarg :joker-as :initform nil :accessor card-joker-as)))
 
-(defun make-card (suit rank)
-  (make-instance 'card :suit suit :rank rank))
+(defun make-card (suit rank &optional joker-as)
+  (make-instance 'card :suit suit :rank rank :joker-as joker-as))
+
+(defun clone-card (c)
+  (when c
+    (make-card (card-suit c) (card-rank c) (card-joker-as c))))
+
+(defun reset-card-joker (c)
+  (when c
+    (setf (card-joker-as c) nil))
+  c)
+
+(defun effective-card-rank (c &optional fallback-joker-val)
+  (when c
+    (if (string= (card-rank c) "JOKER")
+        (or (card-joker-as c) fallback-joker-val)
+        (card-rank c))))
+
+(defun sync-player-top-joker-val (p)
+  (let ((top (first (player-stack p))))
+    (setf (player-joker-val p)
+          (if (and top (string= (card-rank top) "JOKER"))
+              (card-joker-as top)
+              nil))))
 
 (defclass player ()
   ((id :initarg :id :accessor player-id)
@@ -68,14 +92,21 @@
    (turn-dir :initform 1 :accessor game-turn-dir)
    (effect-state :initform nil :accessor game-effect-state)
    (indicator-card :initform nil :accessor game-indicator-card)
-   (move-count :initform 0 :accessor game-move-count)))
+   (move-count :initform 0 :accessor game-move-count)
+   (state-version :initform 1 :accessor game-state-version)))
+
+(defun bump-state-version (state)
+  (when state
+    (incf (game-state-version state))))
 
 ;;; --- JSON Encoding Rules ---
 ;; Tell cl-json how to encode our CLOS objects
 (defmethod encode-json ((obj card) &optional (stream *json-output*))
   (with-object (stream)
     (encode-object-member "suit" (card-suit obj) stream)
-    (encode-object-member "rank" (card-rank obj) stream)))
+    (encode-object-member "rank" (card-rank obj) stream)
+    (when (card-joker-as obj)
+      (encode-object-member "jokerAs" (card-joker-as obj) stream))))
 
 (defmethod encode-json ((obj player) &optional (stream *json-output*))
   (with-object (stream)
@@ -315,19 +346,22 @@
 
 (defun touch-browser-presence (browser-id)
   (when (non-empty-string-p browser-id)
-    (let ((bid (trim-string browser-id))
-          (now (get-universal-time)))
-      (let ((lm (find-lobby-member-by-browser bid)))
-        (when lm
-          (setf (lobby-member-last-seen lm) now)))
-      (maphash (lambda (gid game)
-                 (declare (ignore gid))
-                 (let ((gp (find bid (game-players game)
-                                 :key #'player-browser-id
-                                 :test (lambda (a b) (and a b (string= a b))))))
-                   (when gp
-                     (setf (player-last-seen gp) now))))
-               *games*))))
+    (let* ((bid (trim-string browser-id))
+           (now (get-universal-time))
+           (lm (find-lobby-member-by-browser bid))
+           (should-scan-games (or (null lm)
+                                  (>= (- now (lobby-member-last-seen lm)) 2))))
+      (when lm
+        (setf (lobby-member-last-seen lm) now))
+      (when should-scan-games
+        (maphash (lambda (gid game)
+                   (declare (ignore gid))
+                   (let ((gp (find bid (game-players game)
+                                   :key #'player-browser-id
+                                   :test (lambda (a b) (and a b (string= a b))))))
+                     (when gp
+                       (setf (player-last-seen gp) now))))
+                 *games*)))))
 
 (defun resolve-viewed-game (browser-id &optional requested-game-id)
   (if (non-empty-string-p requested-game-id)
@@ -403,7 +437,7 @@
         :browser-id (player-browser-id p)
         :last-seen (player-last-seen p)
         :hand (copy-list (player-hand p))
-        :stack (copy-list (player-stack p))
+        :stack (mapcar #'clone-card (player-stack p))
         :discard-pile (copy-list (player-discard p))
         :joker-val (player-joker-val p)
         :has-drawn (player-has-drawn p)
@@ -599,7 +633,10 @@
               (as-array-member (stream)
                 (encode-active-game-summary-json g bid stream)))))))))
 
-(defun encode-snapshot-object-for-viewer (snap viewer-id reveal-all stream &key game-obj browser-id include-meta)
+(defun current-lobby-sig ()
+  (format nil "~D-~D" *lobby-version* (floor (get-universal-time) 5)))
+
+(defun encode-snapshot-object-for-viewer (snap viewer-id reveal-all stream &key game-obj browser-id include-meta known-lobby-version)
   (with-object (stream)
     (as-object-member ("players" stream)
       (with-array (stream)
@@ -619,8 +656,17 @@
     (encode-object-member "moveCount" (getf snap :move-count) stream)
     (when (and include-meta game-obj)
       (let* ((human-count (count-if #'player-is-pc (game-players game-obj)))
-             (cpu-count (count-if-not #'player-is-pc (game-players game-obj))))
+             (cpu-count (count-if-not #'player-is-pc (game-players game-obj)))
+             (lobby-sig (current-lobby-sig))
+             (me (find-lobby-member-by-browser browser-id))
+             (my-active-gid (when me
+                              (clear-stale-active-game-ref me)
+                              (when (and (non-empty-string-p (lobby-member-active-game-id me))
+                                         (gethash (lobby-member-active-game-id me) *games*))
+                                (lobby-member-active-game-id me)))))
         (encode-object-member "gameId" (game-id game-obj) stream)
+        (encode-object-member "stateVersion" (game-state-version game-obj) stream)
+        (encode-object-member "lobbyVersion" lobby-sig stream)
         (encode-object-member "gameSpeed" (game-speed game-obj) stream)
         (encode-object-member "humanCount" human-count stream)
         (encode-object-member "cpuCount" cpu-count stream)
@@ -628,32 +674,52 @@
         (encode-object-member "yourPlayerId" viewer-id stream)
         (encode-object-member "isSpectator" (json-bool (null viewer-id)) stream)
         (as-object-member ("lobby" stream)
-          (encode-lobby-json browser-id stream))))))
+          (if (and (non-empty-string-p known-lobby-version)
+                   (string= known-lobby-version lobby-sig))
+              (with-object (stream)
+                (encode-object-member "version" *lobby-version* stream)
+                (encode-object-member "lobbySig" lobby-sig stream)
+                (encode-object-member "yourActiveGameId" my-active-gid stream)
+                (encode-object-member "stub" t stream))
+              (encode-lobby-json browser-id stream)))))))
+
+(defun encode-viewer-state-to-stream (browser-id requested-game-id stream &key known-lobby-version)
+  (let* ((game (resolve-viewed-game browser-id requested-game-id))
+         (me (find-lobby-member-by-browser browser-id))
+         (lobby-sig (current-lobby-sig)))
+    (if game
+        (let ((viewer-id (viewer-player-id-in-game game browser-id))
+              (reveal-all (game-over game))
+              (snap (capture-game-snapshot game)))
+          (encode-snapshot-object-for-viewer snap viewer-id reveal-all stream
+                                             :game-obj game
+                                             :browser-id browser-id
+                                             :include-meta t
+                                             :known-lobby-version known-lobby-version))
+        (with-object (stream)
+          (encode-object-member "status" "no-game" stream)
+          (encode-object-member "phase" "LOBBY" stream)
+          (encode-object-member "stateVersion" 0 stream)
+          (encode-object-member "lobbyVersion" lobby-sig stream)
+          (encode-object-member "yourPlayerId" (when me (lobby-member-id me)) stream)
+          (encode-object-member "isSpectator" nil stream)
+          (as-object-member ("lobby" stream)
+            (encode-lobby-json browser-id stream))))))
 
 (defun encode-full-response-for-viewer (browser-id &optional requested-game-id)
-  (let* ((game (resolve-viewed-game browser-id requested-game-id))
-         (me (find-lobby-member-by-browser browser-id)))
-    (with-output-to-string (stream)
-      (if game
-          (let ((viewer-id (viewer-player-id-in-game game browser-id))
-                (reveal-all (game-over game))
-                (snap (capture-game-snapshot game)))
-            (encode-snapshot-object-for-viewer snap viewer-id reveal-all stream
-                                               :game-obj game
-                                               :browser-id browser-id
-                                               :include-meta t))
-          (with-object (stream)
-            (encode-object-member "status" "no-game" stream)
-            (encode-object-member "phase" "LOBBY" stream)
-            (encode-object-member "yourPlayerId" (when me (lobby-member-id me)) stream)
-            (encode-object-member "isSpectator" nil stream)
-            (as-object-member ("lobby" stream)
-              (encode-lobby-json browser-id stream)))))))
+  (with-output-to-string (stream)
+    (encode-viewer-state-to-stream browser-id requested-game-id stream)))
 
 (defun save-history (state)
   (when state
-    (vector-push-extend (capture-game-snapshot state) (game-history state))
+    (let ((hist (game-history state)))
+      (vector-push-extend (capture-game-snapshot state) hist)
+      (when (> (length hist) 240)
+        (let ((new-len (- (length hist) 40)))
+          (replace hist hist :start1 0 :start2 40)
+          (setf (fill-pointer hist) new-len))))
     (incf (game-move-count state))
+    (bump-state-version state)
     (setf (game-last-step-time state) (get-internal-real-time))))
 
 (defun advance-turn (state &optional (steps 1))
@@ -681,7 +747,9 @@
 (defun replenish-deck (state)
   (let ((all-discards nil))
     (dolist (p (game-players state))
-      (setf all-discards (append all-discards (player-discard p)))
+      (dolist (c (player-discard p))
+        (reset-card-joker c)
+        (push c all-discards))
       (setf (player-discard p) nil))
     (if (< (length all-discards) 13)
         (setf (game-deck state) (append all-discards (init-deck)))
@@ -831,8 +899,10 @@
             (is-down t))
         (loop for c in stack
               for i from 0 below 4
-              unless (string= (card-rank c) "JOKER")
-              do (push (cons i (get-rank-ordinal (card-rank c))) non-jokers))
+              for eff-rank = (effective-card-rank c)
+              for ord = (when eff-rank (get-rank-ordinal eff-rank))
+              when ord
+              do (push (cons i ord) non-jokers))
         (setf non-jokers (nreverse non-jokers))
         (if (< (length non-jokers) 2)
             t
@@ -852,8 +922,9 @@
 
 ;;; --- CPU Logic ---
 (defun get-rank-ordinal (rank-str)
-  (let ((ranks '("ACE" "TWO" "THREE" "FOUR" "FIVE" "SIX" "SEVEN" "EIGHT" "NINE" "TEN" "JACK" "QUEEN" "KING")))
-    (position rank-str ranks :test #'string=)))
+  (when rank-str
+    (let ((ranks '("ACE" "TWO" "THREE" "FOUR" "FIVE" "SIX" "SEVEN" "EIGHT" "NINE" "TEN" "JACK" "QUEEN" "KING")))
+      (position rank-str ranks :test #'string=))))
 
 (defun validate-sequence (top-rank card-rank top-joker-val &optional new-joker-val)
   (let ((t-val (if (string= top-rank "JOKER") top-joker-val top-rank))
@@ -874,7 +945,8 @@
 (defun can-play-on (top-card card &optional top-joker-val new-joker-val)
   (if (null top-card)
       (not (or (string= (card-rank card) "ACE") (string= (card-rank card) "JOKER")))
-      (string= "true" (validate-sequence (card-rank top-card) (card-rank card) top-joker-val new-joker-val))))
+      (let ((eff-top (effective-card-rank top-card top-joker-val)))
+        (string= "true" (validate-sequence (card-rank top-card) (card-rank card) eff-top new-joker-val)))))
 
 (defun distance-to-ace (ord)
   (min ord (- 13 ord)))
@@ -884,8 +956,7 @@
     (if (= size 0)
         13
         (let* ((top-card (first stack))
-               (rank (card-rank top-card))
-               (eff-rank (if (string= rank "JOKER") joker-val rank))
+               (eff-rank (effective-card-rank top-card joker-val))
                (ord (when eff-rank (get-rank-ordinal eff-rank))))
           (if ord
               (distance-to-ace ord)
@@ -895,7 +966,7 @@
 (defun cpu-ideal-next-ordinal (top-card top-joker-val)
   (if (null top-card)
       12
-      (let* ((rank (if (string= (card-rank top-card) "JOKER") top-joker-val (card-rank top-card)))
+      (let* ((rank (effective-card-rank top-card top-joker-val))
              (ord (when rank (get-rank-ordinal rank))))
         (if (null ord)
             12
@@ -925,6 +996,28 @@
             ((= num-players 4) (not (string= suit under-suit)))
             (t t))))))
 
+(defun has-valid-seven-giveaway-card-p (p)
+  (some (lambda (hc)
+          (not (member (card-rank hc) '("ACE" "JOKER") :test #'string=)))
+        (player-hand p)))
+
+(defun opponent-has-eight-option-p (opp)
+  (or (> (length (player-hand opp)) 0)
+      (> (length (player-stack opp)) 1)
+      (> (length (player-discard opp)) 0)))
+
+(defun any-valid-eight-target-p (state p)
+  (some (lambda (opp)
+          (and (not (string= (player-id opp) (player-id p)))
+               (opponent-has-eight-option-p opp)))
+        (game-players state)))
+
+(defun any-valid-ten-target-p (state p)
+  (some (lambda (opp)
+          (and (not (string= (player-id opp) (player-id p)))
+               (top-four-in-order-p (player-stack opp))))
+        (game-players state)))
+
 (defun six-nine-skip-count (num-players)
   (max 1 (floor (1- num-players) 2)))
 
@@ -936,6 +1029,7 @@
          (rank (card-rank c))
          (num-players (length (game-players state))))
     (setf (player-hand p) (remove c hand :count 1 :test #'eq))
+    (reset-card-joker c)
     (push c (player-discard p))
     (setf (game-message state) (format nil "~A discarded ~A." (player-name p) rank))
     
@@ -973,17 +1067,29 @@
            (advance-turn state 2)))
            
       ((string= rank "SEVEN")
-       (if (valid-seven-p state c)
-           (setf (game-effect-state state) `((:type . "SEVEN") (:player . ,(player-id p))))
-           (progn
-             (setf (game-message state) (format nil "~A discarded 7 (did not match under-deck rule)." (player-name p)))
-             (advance-turn state))))
+       (cond
+         ((not (valid-seven-p state c))
+          (setf (game-message state) (format nil "~A discarded 7 (did not match under-deck rule)." (player-name p)))
+          (advance-turn state))
+         ((not (has-valid-seven-giveaway-card-p p))
+          (setf (game-message state) (format nil "~A discarded 7 (no eligible card in hand to give)." (player-name p)))
+          (advance-turn state))
+         (t
+          (setf (game-effect-state state) `((:type . "SEVEN") (:player . ,(player-id p)))))))
        
       ((string= rank "EIGHT")
-       (setf (game-effect-state state) `((:type . "EIGHT") (:player . ,(player-id p)))))
+       (if (any-valid-eight-target-p state p)
+           (setf (game-effect-state state) `((:type . "EIGHT") (:player . ,(player-id p))))
+           (progn
+             (setf (game-message state) (format nil "~A discarded 8 (no opponent cards available to steal)." (player-name p)))
+             (advance-turn state))))
        
       ((string= rank "TEN")
-       (setf (game-effect-state state) `((:type . "TEN") (:player . ,(player-id p)))))
+       (if (any-valid-ten-target-p state p)
+           (setf (game-effect-state state) `((:type . "TEN") (:player . ,(player-id p))))
+           (progn
+             (setf (game-message state) (format nil "~A discarded 10 (no opponent stack has 4 cards in order)." (player-name p)))
+             (advance-turn state))))
        
       ((string= rank "QUEEN")
        (let* ((peek-count num-players)
@@ -1005,7 +1111,9 @@
       ((string= rank "JOKER")
        (if (> (length (player-discard p)) 1)
            (setf (game-effect-state state) `((:type . "JOKER") (:player . ,(player-id p))))
-           (advance-turn state)))
+           (progn
+             (setf (game-message state) (format nil "~A discarded JOKER (no prior discards to recover)." (player-name p)))
+             (advance-turn state))))
        
       (t
        (advance-turn state)))))
@@ -1096,23 +1204,55 @@
     (nth (mod (+ idx dir) num) players)))
 
 ;; --- Discard Target Helpers ---
+(defun resolve-eight-zone (opp preferred)
+  (let ((order (cond
+                 ((string= preferred "STACK") '("STACK" "HAND" "DISCARD"))
+                 ((string= preferred "DISCARD") '("DISCARD" "STACK" "HAND"))
+                 (t '("HAND" "STACK" "DISCARD")))))
+    (dolist (z order)
+      (when (cond
+              ((string= z "HAND") (> (length (player-hand opp)) 0))
+              ((string= z "STACK") (> (length (player-stack opp)) 1))
+              ((string= z "DISCARD") (> (length (player-discard opp)) 0))
+              (t nil))
+        (return-from resolve-eight-zone z)))
+    nil))
+
+(defun get-best-eight-target-opp (state me preferred-opp)
+  (if (and preferred-opp (opponent-has-eight-option-p preferred-opp))
+      preferred-opp
+      (let ((highest-threat -1)
+            (best-opp nil))
+        (dolist (p (game-players state))
+          (when (and (not (string= (player-id p) (player-id me)))
+                     (opponent-has-eight-option-p p))
+            (let ((threat (opp-threat p (player-joker-val p))))
+              (when (> threat highest-threat)
+                (setf highest-threat threat)
+                (setf best-opp p)))))
+        best-opp)))
+
 (defun get-discard-choice-8 (state me opp lvl)
-  (cond
-    ((= lvl 1) "DISCARD")
-    ((= lvl 2) 
-     (if (> (length (player-stack opp)) 1) "STACK" "HAND"))
-    ((>= lvl 7)
-     ;; 8 hand strategy: if need card is likely to be in hand steal to get it
-     (let* ((my-play (find-valid-play (player-hand me) (player-stack me) (player-joker-val me)))
-            (opp-ideal (cpu-ideal-next-ordinal (first (player-stack opp)) (player-joker-val opp)))
-            (my-ideal (cpu-ideal-next-ordinal (first (player-stack me)) (player-joker-val me))))
-       (if (and (not my-play) 
-                (or (eql my-ideal opp-ideal) (> (length (player-hand opp)) 3)))
-           "HAND"
-           (if (> (length (player-stack opp)) 1) "STACK" "HAND"))))
-    (t "HAND")))
+  (declare (ignore state))
+  (let ((preferred
+          (cond
+            ((= lvl 1) "DISCARD")
+            ((= lvl 2)
+             (if (> (length (player-stack opp)) 1) "STACK" "HAND"))
+            ((>= lvl 7)
+             ;; 8 hand strategy: if need card is likely to be in hand steal to get it
+             (let* ((my-play (find-valid-play (player-hand me) (player-stack me) (player-joker-val me)))
+                    (opp-ideal (cpu-ideal-next-ordinal (first (player-stack opp)) (player-joker-val opp)))
+                    (my-ideal (cpu-ideal-next-ordinal (first (player-stack me)) (player-joker-val me))))
+               (if (and (not my-play)
+                        (or (eql my-ideal opp-ideal) (> (length (player-hand opp)) 3)))
+                   "HAND"
+                   (if (> (length (player-stack opp)) 1) "STACK" "HAND"))))
+            (t "HAND"))))
+    (or (resolve-eight-zone opp preferred) "HAND")))
 
 (defun get-discard-choice-10 (state me opp lvl)
+  (declare (ignore state me lvl))
   (if (top-four-in-order-p (player-stack opp))
       "STACK"
       "DISCARD"))
@@ -1126,9 +1266,8 @@
              (stack (player-stack opp))
              (top (first stack)))
         (when top
-          (let* ((top-ord (if (string= (card-rank top) "JOKER")
-                              (get-rank-ordinal (player-joker-val opp))
-                              (get-rank-ordinal (card-rank top))))
+          (let* ((eff-top (effective-card-rank top (player-joker-val opp)))
+                 (top-ord (when eff-top (get-rank-ordinal eff-top)))
                  (dir (get-stack-direction stack)))
             (when top-ord
               (let ((going-up (if (not (null dir)) 
@@ -1183,8 +1322,11 @@
          (format nil "{\"player\":\"~A\", \"target-id\":\"~A\", \"card-idx\":~A}" 
                  (player-id me) (if best-target (player-id best-target) "") card-idx)))
       ((string= card-rank "EIGHT")
-       (format nil "{\"player\":\"~A\", \"target-id\":\"~A\", \"choice\":\"~A\"}" 
-               (player-id me) (if opp (player-id opp) "") (if opp (get-discard-choice-8 state me opp lvl) "HAND")))
+       (let ((eight-opp (get-best-eight-target-opp state me opp)))
+         (format nil "{\"player\":\"~A\", \"target-id\":\"~A\", \"choice\":\"~A\"}"
+                 (player-id me)
+                 (if eight-opp (player-id eight-opp) "")
+                 (if eight-opp (get-discard-choice-8 state me eight-opp lvl) "HAND"))))
       ((string= card-rank "TEN")
        (let* ((ten-opp (or (get-best-ten-target-opp state me lvl) opp))
               (choice (if (and ten-opp (top-four-in-order-p (player-stack ten-opp))) "STACK" "DISCARD")))
@@ -1243,15 +1385,16 @@
            (format nil "{\"player\":\"~A\", \"keepIndices\":[~{~A~^,~}], \"putBackIndices\":[~{~A~^,~}]}"
                    (player-id me) keep-indices put-back-indices))))
       ((string= card-rank "JOKER")
-       ;; Pick to take from discard to hand
+       ;; Pick a prior discard (index >= 1; index 0 is the Joker just discarded!)
        (let* ((d (player-discard me))
-              (idx (if (>= lvl 3)
-                       ;; L3 looks for Q or 8
-                       (or (position "QUEEN" d :key #'card-rank :test #'string=)
-                           (position "EIGHT" d :key #'card-rank :test #'string=)
-                           0)
-                       0)))
-         (format nil "{\"player\":\"~A\", \"choice\":\"HAND\", \"card-idx-1\":~A}" (player-id me) (or idx 0))))
+              (prior (rest d))
+              (idx (when prior
+                     (if (>= lvl 3)
+                         (let ((q-pos (position "QUEEN" prior :key #'card-rank :test #'string=))
+                               (e-pos (position "EIGHT" prior :key #'card-rank :test #'string=)))
+                           (1+ (or q-pos e-pos 0)))
+                         1))))
+         (format nil "{\"player\":\"~A\", \"choice\":\"HAND\", \"card-idx-1\":~A}" (player-id me) (or idx 1))))
       (t "{}"))))
 
 (defun choose-best-direction (hand top-ord)
@@ -1283,8 +1426,10 @@
   (let ((non-jokers nil))
     (loop for c in stack
           for i from 0
-          unless (string= (card-rank c) "JOKER")
-          do (push (cons i (get-rank-ordinal (card-rank c))) non-jokers))
+          for eff-rank = (effective-card-rank c)
+          for ord = (when eff-rank (get-rank-ordinal eff-rank))
+          when ord
+          do (push (cons i ord) non-jokers))
     (setf non-jokers (nreverse non-jokers))
     (if (< (length non-jokers) 2)
         nil
@@ -1300,15 +1445,15 @@
             ((= (mod (- ord1 ord2) 13) (mod (- 0 diff-idx) 13)) :down)
             (t nil))))))
 
-(defun find-valid-play (hand stack joker-val)
+(defun find-valid-play (hand stack joker-val &optional lock-stack-dir)
   ;; Returns (index . proposed-joker-val) of first valid play
   (let* ((top (first stack))
-         (dir (when top
-                (let ((top-ord (if (string= (card-rank top) "JOKER") 
-                                   (get-rank-ordinal joker-val) 
-                                   (get-rank-ordinal (card-rank top)))))
-                  (when top-ord
-                    (choose-best-direction hand top-ord))))))
+         (eff-top (when top (effective-card-rank top joker-val)))
+         (top-ord (when eff-top (get-rank-ordinal eff-top)))
+         (dir (when top-ord
+                (if (and lock-stack-dir (>= (length stack) 2))
+                    (or (get-stack-direction stack) (choose-best-direction hand top-ord))
+                    (choose-best-direction hand top-ord)))))
     (loop for i from 0 below (length hand) do
           (let* ((c (nth i hand))
                  (r (card-rank c)))
@@ -1317,10 +1462,7 @@
                 (dolist (v '("ACE" "TWO" "THREE" "FOUR" "FIVE" "SIX" "SEVEN" "EIGHT" "NINE" "TEN" "JACK" "QUEEN" "KING"))
                   (when (not (member v '("TWO" "ACE" "KING") :test #'string=))
                     (when (can-play-on top c joker-val v)
-                      (let* ((top-ord (when top (if (string= (card-rank top) "JOKER") 
-                                                    (get-rank-ordinal joker-val) 
-                                                    (get-rank-ordinal (card-rank top)))))
-                             (v-ord (get-rank-ordinal v))
+                      (let* ((v-ord (get-rank-ordinal v))
                              (is-valid-dir (or (null dir)
                                                (null top-ord)
                                                (if (eq dir :up)
@@ -1330,10 +1472,7 @@
                           (return-from find-valid-play (cons i v)))))))
                 ;; normal card
                 (when (can-play-on top c joker-val nil)
-                  (let* ((top-ord (when top (if (string= (card-rank top) "JOKER") 
-                                                (get-rank-ordinal joker-val) 
-                                                (get-rank-ordinal (card-rank top)))))
-                         (c-ord (get-rank-ordinal r))
+                  (let* ((c-ord (get-rank-ordinal r))
                          (is-valid-dir (or (null dir)
                                            (null top-ord)
                                            (if (eq dir :up)
@@ -1373,12 +1512,14 @@
            (if (some (lambda (p2) (and (not (string= (player-id p2) (player-id me))) (top-four-in-order-p (player-stack p2)))) (game-players state))
                (incf val (cond ((= lvl 4) 30) ((= lvl 2) 25) (t 20))) ; Stealing to hand helps L4 & L2
                (setf val -1000000)))
-          ((string= r "EIGHT") 
-           (incf val (cond 
-                       ((and (= lvl 5) opp (>= (length (player-hand opp)) 6)) 40) ; Anti-hoarder extreme value
-                       ((= lvl 4) 30) ; Hoarder values steal to build hand
-                       ((= lvl 2) 25) ; Sandbagger values steal
-                       (t 20))))
+          ((string= r "EIGHT")
+           (if (any-valid-eight-target-p state me)
+               (incf val (cond
+                           ((and (= lvl 5) opp (>= (length (player-hand opp)) 6)) 40) ; Anti-hoarder extreme value
+                           ((= lvl 4) 30) ; Hoarder values steal to build hand
+                           ((= lvl 2) 25) ; Sandbagger values steal
+                           (t 20)))
+               (setf val -1000000)))
           ((string= r "QUEEN")
            (incf val (+ (cond ((or (= lvl 4) (= lvl 5)) 25) (t 12))
                         (* 6 (1- (queen-keep-count (length (game-players state)))))))) ; L4/L5 use Q heavily to dig; scales with player count
@@ -1406,16 +1547,17 @@
             (when (and top-opp (<= opp-dist 2) (member r '("JACK" "SIX" "NINE" "FOUR") :test #'string=))
               (incf val 50))))
         
-        ;; Sequence card protection
+        ;; Sequence card protection (allow discarding redundant duplicate copies)
         (when (and top-ord dir (not (string= r "JOKER")))
           (let* ((c-ord (get-rank-ordinal r))
                  (is-needed (if (eq dir :up)
                                 (> c-ord top-ord)
-                                (and (> c-ord 0) (< c-ord top-ord)))))
-            (if is-needed
+                                (and (> c-ord 0) (< c-ord top-ord))))
+                 (copy-count (count r hand :key #'card-rank :test #'string=)))
+            (if (and is-needed (<= copy-count 1))
                 (if kamikaze
-                    (decf val 50)  
-                    (decf val 500)) 
+                    (decf val 50)
+                    (decf val 500))
                 (incf val 2))))
         val)))
 
@@ -1425,15 +1567,10 @@
          (best-val -1000000)
          (stack (player-stack me))
          (top (first stack))
-         (dir (when top
-                (let ((top-ord (if (string= (card-rank top) "JOKER") 
-                                   (get-rank-ordinal (player-joker-val me)) 
-                                   (get-rank-ordinal (card-rank top)))))
-                  (when top-ord
-                    (choose-best-direction hand top-ord)))))
-         (top-ord (when top (if (string= (card-rank top) "JOKER") 
-                                (get-rank-ordinal (player-joker-val me)) 
-                                (get-rank-ordinal (card-rank top)))))
+         (eff-top (when top (effective-card-rank top (player-joker-val me))))
+         (top-ord (when eff-top (get-rank-ordinal eff-top)))
+         (dir (when top-ord
+                (choose-best-direction hand top-ord)))
          (opp (cond ((= lvl 5) (get-highest-hoarder-opp state me)) ((>= lvl 2) (get-highest-threat-opp state me)) (t (get-highest-stack-opp state me))))
          (kamikaze (let ((opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
                      (<= opp-dist 2))))
@@ -1464,21 +1601,21 @@
 
 (defun cpu-level-0-turn (state p)
   ;; L0: Play random valid card, or random discard
-  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p))))
+  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p))))
     (if play
         (list "play" (car play) (cdr play))
         (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 0)))))
 
 (defun cpu-level-1-turn (state p)
   ;; L1: Greedy. Always play to stack if possible. Else discard best card.
-  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p))))
+  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p))))
     (if play
         (list "play" (car play) (cdr play))
         (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 1)))))
 
 (defun cpu-level-2-turn (state p)
   ;; L2: Sandbagger. Holds cards if stack is low unless it has burst.
-  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)))
+  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
         (hand-size (length (player-hand p)))
         (dist (stack-distance (player-stack p) (player-joker-val p))))
     (if play
@@ -1491,7 +1628,7 @@
 (defun cpu-level-3-turn (state p)
   ;; L3: Mastermind. Knows L2 sandbags. Balances stack and hand.
   ;; Implements Endgame King-Making and Threat disruption.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
          (opp (get-highest-threat-opp state p))
          (opp-threat-val (if opp (opp-threat opp (player-joker-val opp)) 0))
          (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
@@ -1534,7 +1671,7 @@
   ;; L4: The Deceiver. Assumes opponents are L3.
   ;; Hides threat by staying below L3's radar (threat <= 15, dist > 2) until ready to burst.
   ;; Free-rides on L3's kamikaze if there are > 2 players.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
          (opp (get-highest-threat-opp state p))
          (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14))
          (my-dist (stack-distance (player-stack p) (player-joker-val p)))
@@ -1575,7 +1712,7 @@
   ;; L5: The Profiler / Anti-Hoarder. Assumes opponents are L4 (hoarders) or L3 (disruptors).
   ;; Modifies threat assessment to punish massive hand sizes (Hoarders).
   ;; If table is entirely passive (all L2/L4 hoarding), L5 might just rush like L1.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
          (opp (get-highest-hoarder-opp state p))
          (opp-hoard-val (if opp (opp-hoard-threat opp (player-joker-val opp)) 0))
          (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
@@ -1623,7 +1760,7 @@
   ;; L6: The Profiler / Anti-Hoarder. Assumes opponents are L4 (hoarders) or L3 (disruptors).
   ;; Modifies threat assessment to punish massive hand sizes (Hoarders).
   ;; If table is entirely passive (all L2/L4 hoarding), L6 might just rush like L1.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
          (opp (get-highest-hoarder-opp state p))
          (opp-hoard-val (if opp (opp-hoard-threat opp (player-joker-val opp)) 0))
          (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
@@ -1671,7 +1808,7 @@
   ;; L7: The Profiler / Anti-Hoarder. Assumes opponents are L4 (hoarders) or L3 (disruptors).
   ;; Modifies threat assessment to punish massive hand sizes (Hoarders).
   ;; If table is entirely passive (all L2/L4 hoarding), L7 might just rush like L1.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
          (opp (get-highest-hoarder-opp state p))
          (opp-hoard-val (if opp (opp-hoard-threat opp (player-joker-val opp)) 0))
          (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
@@ -1719,7 +1856,7 @@
 (defun cpu-level-8-turn (state p)
   ;; L8: Information Tracker / Chameleon.
   ;; Masks archetype by avoiding hoarding if threatened. Uses perfect timing.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
          (opp (get-highest-threat-opp state p)))
     (if play
         (if (and opp (> (length (player-hand p)) 4) (> (opp-threat opp (player-joker-val opp)) 15))
@@ -1734,8 +1871,9 @@
 (defun cpu-level-9-turn (state p)
   ;; L9: Meta-Manipulator.
   ;; Discards high-value false signals, uses Jokers to pollute hand if playing defensively.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
          (opp (get-highest-threat-opp state p)))
+    (declare (ignore opp))
     (if play
         (list "play" (car play) (cdr play))
         (if (player-has-played-to-stack p)
@@ -1745,7 +1883,7 @@
 (defun cpu-level-10-turn (state p)
   ;; L10: Nash Approximator.
   ;; flawless execution, optimal risk management.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p))))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p))))
     (if play
         (list "play" (car play) (cdr play))
         (if (player-has-played-to-stack p)
@@ -1800,6 +1938,26 @@
               (format nil "~A used Fortune Seer (kept ~A, put back ~A)!"
                       (player-name p) (length keep-indices) (length put-back-indices)))))))
 
+(defun valid-joker-rank-names ()
+  '("THREE" "FOUR" "FIVE" "SIX" "SEVEN" "EIGHT" "NINE" "TEN" "JACK" "QUEEN"))
+
+(defun try-joker-stack-pair (top-card top-jval first-c second-c)
+  "Check if FIRST-C plays validly on TOP-CARD and SECOND-C plays validly on FIRST-C.
+Returns (values t first-joker-as second-joker-as) if valid, or NIL."
+  (let ((first-is-joker (string= (card-rank first-c) "JOKER"))
+        (second-is-joker (string= (card-rank second-c) "JOKER")))
+    (when (and (null top-card) (or first-is-joker (string= (card-rank first-c) "ACE")))
+      (return-from try-joker-stack-pair nil))
+    (let ((first-cands (if first-is-joker (valid-joker-rank-names) (list nil)))
+          (second-cands (if second-is-joker (valid-joker-rank-names) (list nil))))
+      (dolist (fj first-cands)
+        (when (can-play-on top-card first-c top-jval fj)
+          (dolist (sj second-cands)
+            (let ((first-eff (if first-is-joker fj (card-rank first-c))))
+              (when (string= "true" (validate-sequence (card-rank first-c) (card-rank second-c) first-eff sj))
+                (return-from try-joker-stack-pair (values t fj sj)))))))
+      nil)))
+
 (defun resolve-cpu-effect (state p)
   (let ((effect (game-effect-state state)))
     (when (and effect (string= (cdr (assoc :player effect)) (player-id p)))
@@ -1820,12 +1978,15 @@
                        (setf (game-message state) (format nil "~A tried to give an Ace/Joker but failed!" (player-name p)))
                        (progn
                          (setf (player-hand p) (remove c2 (player-hand p) :count 1 :test #'eq))
+                         (reset-card-joker c2)
                          (push c2 (player-stack target-p))
+                         (sync-player-top-joker-val target-p)
                          (setf (game-message state) (format nil "~A ruined ~A's stack with ~A!" (player-name p) (player-name target-p) (card-rank c2))))))))
               ((string= etype "EIGHT")
                (let* ((target-id (cdr (assoc :target-id json)))
                       (target-p (find target-id (game-players state) :key #'player-id :test #'string=))
-                      (choice (cdr (assoc :choice json))))
+                      (raw-choice (cdr (assoc :choice json)))
+                      (choice (when target-p (or (resolve-eight-zone target-p (or raw-choice "HAND")) raw-choice))))
                  (when target-p
                    (cond
                      ((string= choice "HAND")
@@ -1839,12 +2000,15 @@
                       (if (> (length (player-stack target-p)) 1)
                           (let ((c2 (pop (player-stack target-p))))
                             (when c2
+                              (reset-card-joker c2)
+                              (sync-player-top-joker-val target-p)
                               (push c2 (player-hand p))
                               (setf (game-message state) (format nil "~A stole from ~A's stack!" (player-name p) (player-name target-p)))))
                           (setf (game-message state) (format nil "~A couldn't take the last card from ~A's stack!" (player-name p) (player-name target-p)))))
                      ((string= choice "DISCARD")
                       (let ((c2 (pop (player-discard target-p))))
                         (when c2
+                          (reset-card-joker c2)
                           (push c2 (player-hand p))
                           (setf (game-message state) (format nil "~A stole from ~A's discard!" (player-name p) (player-name target-p))))))))))
               ((string= etype "TEN")
@@ -1855,7 +2019,10 @@
                    (when (and (string= choice "STACK") (top-four-in-order-p (player-stack target-p)))
                      (dotimes (i 3)
                        (let ((c2 (pop (player-stack target-p))))
-                         (when c2 (push c2 (player-hand p)))))
+                         (when c2
+                           (reset-card-joker c2)
+                           (push c2 (player-hand p)))))
+                     (sync-player-top-joker-val target-p)
                      (setf (game-message state) (format nil "~A took 3 cards from ~A's stack!" (player-name p) (player-name target-p)))))))
               ((string= etype "QUEEN")
                (apply-queen-resolution state p effect json))
@@ -1865,9 +2032,11 @@
                  (cond
                    ((string= choice "HAND")
                     (let* ((d (player-discard p))
-                           (c2 (when card-idx-1 (nth card-idx-1 d))))
+                           (c2 (when (and (integerp card-idx-1) (>= card-idx-1 1) (< card-idx-1 (length d)))
+                                 (nth card-idx-1 d))))
                       (when c2
                         (setf (player-discard p) (remove c2 d :count 1 :test #'eq))
+                        (reset-card-joker c2)
                         (push c2 (player-hand p))
                         (setf (game-message state) (format nil "~A returned a discard to hand." (player-name p)))))))))))
         (error (e)
@@ -1881,7 +2050,10 @@
   (let ((type (car action-data)))
     (cond
       ((string= type "skip")
-       (setf (game-message state) (format nil "~A skipped their turn." (player-name p)))
+       (setf (game-message state)
+             (if (player-has-played-to-stack p)
+                 (format nil "~A ended their turn." (player-name p))
+                 (format nil "~A skipped their turn." (player-name p))))
        (advance-turn state)
        (save-history state))
       ((string= type "play")
@@ -1890,11 +2062,16 @@
              (hand (player-hand p)))
          (let ((c (nth idx hand)))
            (setf (player-hand p) (append (subseq hand 0 idx) (subseq hand (1+ idx))))
+           (if (string= (card-rank c) "JOKER")
+               (setf (card-joker-as c) jval)
+               (reset-card-joker c))
            (push c (player-stack p))
-           (when (string= (card-rank c) "JOKER")
-             (setf (player-joker-val p) jval))
+           (sync-player-top-joker-val p)
            (setf (player-has-played-to-stack p) t)
-           (setf (game-message state) (format nil "~A played ~A." (player-name p) (card-rank c)))
+           (setf (game-message state)
+                 (if (string= (card-rank c) "JOKER")
+                     (format nil "~A played JOKER (as ~A)." (player-name p) jval)
+                     (format nil "~A played ~A." (player-name p) (card-rank c))))
            (when (string= (card-rank c) "ACE")
              (setf (game-over state) t)
              (setf (game-message state) (format nil "~A Wins!" (player-name p))))
@@ -1902,7 +2079,10 @@
       ((string= type "discard")
        (if (or (player-has-played-to-stack p) (player-has-discarded p))
            (when (eq p (nth (game-current-player-idx state) (game-players state)))
-             (setf (game-message state) (format nil "~A skipped their turn." (player-name p)))
+             (setf (game-message state)
+                   (if (player-has-played-to-stack p)
+                       (format nil "~A ended their turn." (player-name p))
+                       (format nil "~A skipped their turn." (player-name p))))
              (advance-turn state)
              (save-history state))
            (let* ((idx (cadr action-data))
@@ -1911,7 +2091,10 @@
                        (nth idx hand))))
              (if (null c)
                  (when (eq p (nth (game-current-player-idx state) (game-players state)))
-                   (setf (game-message state) (format nil "~A skipped their turn." (player-name p)))
+                   (setf (game-message state)
+                         (if (player-has-played-to-stack p)
+                             (format nil "~A ended their turn." (player-name p))
+                             (format nil "~A skipped their turn." (player-name p))))
                    (advance-turn state)
                    (save-history state))
                  (progn
@@ -1998,24 +2181,27 @@
     (setf *cpu-timer-thread*
           (bt:make-thread
            (lambda ()
-             (let ((tick 0))
+             (let ((tick 0)
+                   (has-games nil))
                (loop while (= gen *cpu-timer-generation*) do
-                 (sleep 0.05)
+                 (sleep (if has-games 0.08 0.25))
                  (incf tick)
                  (handler-case
                      (bt:with-lock-held (*game-lock*)
                        (when (= gen *cpu-timer-generation*)
-                         (let ((now-internal (get-internal-real-time))
-                               (units (float internal-time-units-per-second 1.0d0)))
-                           (maphash (lambda (gid state)
-                                      (declare (ignore gid))
-                                      (when (cpu-step-due-p state)
-                                        (let ((elapsed-sec (/ (- now-internal (game-last-step-time state))
-                                                              units)))
-                                          (when (>= elapsed-sec (game-speed state))
-                                            (setf (game-last-step-time state) now-internal)
-                                            (process-one-cpu-step state)))))
-                                    *games*))
+                         (setf has-games (plusp (hash-table-count *games*)))
+                         (when has-games
+                           (let ((now-internal (get-internal-real-time))
+                                 (units (float internal-time-units-per-second 1.0d0)))
+                             (maphash (lambda (gid state)
+                                        (declare (ignore gid))
+                                        (when (cpu-step-due-p state)
+                                          (let ((elapsed-sec (/ (- now-internal (game-last-step-time state))
+                                                                units)))
+                                            (when (>= elapsed-sec (game-speed state))
+                                              (setf (game-last-step-time state) now-internal)
+                                              (process-one-cpu-step state)))))
+                                      *games*)))
                          (when (= (mod tick 100) 0)
                            (prune-finished-games))))
                    (error (e)
@@ -2064,19 +2250,36 @@
         (values nil "not-your-turn" "It is not your turn.")))
     (values p nil nil)))
 
-(defun json-error-response (reason message)
+(defun json-error-response (reason message &key browser-id requested-game-id include-state)
   (with-output-to-string (stream)
     (with-object (stream)
       (encode-object-member "status" "error" stream)
       (encode-object-member "reason" reason stream)
       (encode-object-member "error" message stream)
-      (encode-object-member "message" message stream))))
+      (encode-object-member "message" message stream)
+      (when include-state
+        (as-object-member ("state" stream)
+          (encode-viewer-state-to-stream browser-id requested-game-id stream))))))
+
+(defun json-ok-with-state (browser-id &key requested-game-id extra-alist)
+  (with-output-to-string (stream)
+    (with-object (stream)
+      (encode-object-member "status" "ok" stream)
+      (dolist (pair extra-alist)
+        (encode-object-member (car pair) (cdr pair) stream))
+      (as-object-member ("state" stream)
+        (encode-viewer-state-to-stream browser-id requested-game-id stream)))))
 
 ;;; --- HTTP API Handlers ---
 (defun req-param (name)
   (when (and (boundp '*request*) *request*)
     (or (cdr (assoc name (get-parameters* *request*) :test #'string-equal))
         (cdr (assoc name (post-parameters* *request*) :test #'string-equal)))))
+
+(define-easy-handler (api-health :uri "/api/health") ()
+  (setf (content-type*) "application/json")
+  (setf (header-out :cache-control) "no-store")
+  "{\"ok\":true}")
 
 (define-easy-handler (api-sync-client :uri "/api/sync-client") (browserId gameId)
   (setf (content-type*) "application/json")
@@ -2112,25 +2315,55 @@
                  (json-error-response reason msg)
                  (let ((parsed-speed (parse-speed-seconds speed)))
                    (when parsed-speed
-                     (setf (game-speed game) parsed-speed))
-                   (with-output-to-string (stream)
-                     (with-object (stream)
-                       (encode-object-member "status" "ok" stream)
-                       (encode-object-member "gameSpeed" (game-speed game) stream))))))))))))
+                     (setf (game-speed game) parsed-speed)
+                     (bump-state-version game))
+                   (json-ok-with-state browserId
+                                       :requested-game-id gameId
+                                       :extra-alist (list (cons "gameSpeed" (game-speed game)))))))))))))
 
 (define-easy-handler (api-cpu-turn :uri "/api/cpu-turn") ()
   (setf (content-type*) "application/json")
   (setf (header-out :cache-control) "no-store")
   (encode-json-to-string '((:status . "ok"))))
 
-(define-easy-handler (api-state :uri "/api/state") (browserId gameId)
+(define-easy-handler (api-state :uri "/api/state") (browserId gameId km kl kg)
   (setf (content-type*) "application/json")
   (setf (header-out :cache-control) "no-store")
   (let ((browserId (or browserId (req-param "browserId")))
-        (gameId (or gameId (req-param "gameId"))))
+        (gameId (or gameId (req-param "gameId")))
+        (km (or km (req-param "km")))
+        (kl (or kl (req-param "kl")))
+        (kg (or kg (req-param "kg"))))
     (bt:with-lock-held (*game-lock*)
       (touch-browser-presence browserId)
-      (encode-full-response-for-viewer browserId gameId))))
+      (let* ((game (resolve-viewed-game browserId gameId))
+             (me (find-lobby-member-by-browser browserId))
+             (my-active-gid (when me (lobby-member-active-game-id me)))
+             (lobby-sig (current-lobby-sig)))
+        (cond
+          (game
+           (let* ((cur-gid (game-id game))
+                  (cur-ver (write-to-string (game-state-version game)))
+                  (spectate-switch-pending (and (non-empty-string-p gameId)
+                                                (non-empty-string-p my-active-gid)
+                                                (gethash my-active-gid *games*)
+                                                (not (string= my-active-gid cur-gid)))))
+             (if (and (not spectate-switch-pending)
+                      (non-empty-string-p kg)
+                      (string= kg cur-gid)
+                      (non-empty-string-p km)
+                      (string= km cur-ver))
+                 "{\"unchanged\":true}"
+                 (with-output-to-string (stream)
+                   (encode-viewer-state-to-stream browserId gameId stream :known-lobby-version kl)))))
+          (t
+           (if (and (non-empty-string-p kg)
+                    (string= kg "lobby")
+                    (non-empty-string-p kl)
+                    (string= kl lobby-sig))
+               "{\"unchanged\":true}"
+               (with-output-to-string (stream)
+                 (encode-viewer-state-to-stream browserId gameId stream :known-lobby-version kl)))))))))
 
 (define-easy-handler (api-lobby-join :uri "/api/lobby/join") (name browserId)
   (setf (content-type*) "application/json")
@@ -2142,12 +2375,8 @@
           (upsert-lobby-member name browserId)
         (if err
             (json-error-response "lobby-join-failed" err)
-            (with-output-to-string (stream)
-              (with-object (stream)
-                (encode-object-member "status" "ok" stream)
-                (encode-object-member "yourPlayerId" (lobby-member-id member) stream)
-                (as-object-member ("lobby" stream)
-                  (encode-lobby-json browserId stream)))))))))
+            (json-ok-with-state browserId
+                                :extra-alist (list (cons "yourPlayerId" (lobby-member-id member)))))))))
 
 (define-easy-handler (api-lobby-leave :uri "/api/lobby/leave") (browserId targetId)
   (setf (content-type*) "application/json")
@@ -2165,11 +2394,7 @@
           (remove-member-from-all-offers (lobby-member-id target))
           (setf *lobby-players* (remove target *lobby-players* :test #'eq))
           (incf *lobby-version*)))
-      (with-output-to-string (stream)
-        (with-object (stream)
-          (encode-object-member "status" "ok" stream)
-          (as-object-member ("lobby" stream)
-            (encode-lobby-json browserId stream)))))))
+      (json-ok-with-state browserId))))
 
 (define-easy-handler (api-lobby-reset :uri "/api/lobby/reset") (browserId)
   (setf (content-type*) "application/json")
@@ -2184,11 +2409,7 @@
       (setf *next-human-id* 1)
       (setf *game-state* nil)
       (incf *lobby-version*)
-      (with-output-to-string (stream)
-        (with-object (stream)
-          (encode-object-member "status" "ok" stream)
-          (as-object-member ("lobby" stream)
-            (encode-lobby-json browserId stream)))))))
+      (json-ok-with-state browserId))))
 
 (define-easy-handler (api-offers-create :uri "/api/offers/create") (browserId humanSeats cpuCount cpuSpeed targets cpuLevels cpuAvgLevel)
   (setf (content-type*) "application/json")
@@ -2236,11 +2457,9 @@
                                :start-note (format nil "Solo game (~A CPU~P, ~,1Fs speed~A). "
                                                    cpus cpus spd
                                                    (format-cpu-level-note cpus levels avg-level)))))
-                   (with-output-to-string (stream)
-                     (with-object (stream)
-                       (encode-object-member "status" "ok" stream)
-                       (encode-object-member "gameStarted" t stream)
-                       (encode-object-member "gameId" (game-id state) stream))))
+                   (json-ok-with-state browserId
+                                       :extra-alist (list (cons "gameStarted" t)
+                                                          (cons "gameId" (game-id state)))))
                  (let ((offer (make-instance 'game-offer
                                              :id *next-offer-id*
                                              :creator-id (lobby-member-id caller)
@@ -2255,11 +2474,9 @@
                    (push offer *game-offers*)
                    (setf *game-offers* (sort *game-offers* #'< :key #'offer-id))
                    (incf *lobby-version*)
-                   (with-output-to-string (stream)
-                     (with-object (stream)
-                       (encode-object-member "status" "ok" stream)
-                       (encode-object-member "gameStarted" nil stream)
-                       (encode-object-member "offerId" (offer-id offer) stream))))))))))))
+                   (json-ok-with-state browserId
+                                       :extra-alist (list (cons "gameStarted" nil)
+                                                          (cons "offerId" (offer-id offer)))))))))))))
 
 (define-easy-handler (api-offers-accept :uri "/api/offers/accept") (browserId offerId)
   (setf (content-type*) "application/json")
@@ -2311,18 +2528,14 @@
                                  :start-note (format nil "Offer accepted (~A CPU~P, ~,1Fs speed~A). "
                                                      cpus cpus spd
                                                      (format-cpu-level-note cpus lvls avg-lvl)))))
-                     (with-output-to-string (stream)
-                       (with-object (stream)
-                         (encode-object-member "status" "ok" stream)
-                         (encode-object-member "gameStarted" t stream)
-                         (encode-object-member "gameId" (game-id state) stream)))))
+                     (json-ok-with-state browserId
+                                         :extra-alist (list (cons "gameStarted" t)
+                                                            (cons "gameId" (game-id state))))))
                  (progn
                    (incf *lobby-version*)
-                   (with-output-to-string (stream)
-                     (with-object (stream)
-                       (encode-object-member "status" "ok" stream)
-                       (encode-object-member "gameStarted" nil stream)
-                       (encode-object-member "offerId" (offer-id offer) stream))))))))))))
+                   (json-ok-with-state browserId
+                                       :extra-alist (list (cons "gameStarted" nil)
+                                                          (cons "offerId" (offer-id offer)))))))))))))
 
 (define-easy-handler (api-offers-start :uri "/api/offers/start") (browserId offerId)
   (setf (content-type*) "application/json")
@@ -2358,11 +2571,9 @@
                                  :start-note (format nil "Started early (~A CPU~P, ~,1Fs speed~A). "
                                                      cpus cpus spd
                                                      (format-cpu-level-note cpus lvls avg-lvl)))))
-                     (with-output-to-string (stream)
-                       (with-object (stream)
-                         (encode-object-member "status" "ok" stream)
-                         (encode-object-member "gameStarted" t stream)
-                         (encode-object-member "gameId" (game-id state) stream)))))))))))))
+                     (json-ok-with-state browserId
+                                         :extra-alist (list (cons "gameStarted" t)
+                                                            (cons "gameId" (game-id state))))))))))))))
 
 (define-easy-handler (api-offers-cancel :uri "/api/offers/cancel") (browserId offerId)
   (setf (content-type*) "application/json")
@@ -2376,7 +2587,7 @@
         (when (and caller offer (string= (lobby-member-id caller) (offer-creator-id offer)))
           (setf *game-offers* (remove offer *game-offers* :test #'eq))
           (incf *lobby-version*))
-        (encode-json-to-string '((:status . "ok")))))))
+        (json-ok-with-state browserId)))))
 
 (define-easy-handler (api-offers-leave :uri "/api/offers/leave") (browserId offerId)
   (setf (content-type*) "application/json")
@@ -2393,7 +2604,7 @@
                 (setf *game-offers* (remove offer *game-offers* :test #'eq))
                 (setf (offer-joined-ids offer) (remove cid (offer-joined-ids offer) :test #'string=)))
             (incf *lobby-version*)))
-        (encode-json-to-string '((:status . "ok")))))))
+        (json-ok-with-state browserId)))))
 
 (define-easy-handler (api-server-info :uri "/api/server-info") ()
   (setf (content-type*) "application/json")
@@ -2417,9 +2628,10 @@
                                             :require-no-effect t)
           (cond
             ((null p)
-             (json-error-response reason msg))
+             (json-error-response reason msg :browser-id browserId :requested-game-id gameId :include-state t))
             ((player-has-drawn p)
-             (json-error-response "already-drawn" "You already drew a card this turn."))
+             (json-error-response "already-drawn" "You already drew a card this turn."
+                                  :browser-id browserId :requested-game-id gameId :include-state t))
             (t
              (let ((c (draw-card-from-deck game)))
                (when c
@@ -2427,14 +2639,16 @@
                  (setf (player-has-drawn p) t)
                  (setf (game-message game) (format nil "~A drew a card." (player-name p)))
                  (save-history game)))
-             (encode-json-to-string '((:status . "ok"))))))))))
+             (json-ok-with-state browserId :requested-game-id gameId))))))))
 
-(define-easy-handler (api-play :uri "/api/play") (player cardIdx jokerval browserId gameId)
+(define-easy-handler (api-play :uri "/api/play") (player cardIdx jokerval cardRank cardSuit browserId gameId)
   (setf (content-type*) "application/json")
   (setf (header-out :cache-control) "no-store")
   (let ((player (or player (req-param "player")))
         (cardIdx (or cardIdx (req-param "cardIdx")))
         (jokerval (or jokerval (req-param "jokerval")))
+        (cardRank (or cardRank (req-param "cardRank")))
+        (cardSuit (or cardSuit (req-param "cardSuit")))
         (browserId (or browserId (req-param "browserId")))
         (gameId (or gameId (req-param "gameId"))))
     (bt:with-lock-held (*game-lock*)
@@ -2446,26 +2660,40 @@
                                             :require-no-effect t)
           (cond
             ((null p)
-             (json-error-response reason msg))
+             (json-error-response reason msg :browser-id browserId :requested-game-id gameId :include-state t))
             ((not (player-has-drawn p))
              (setf (game-message game) "Draw a card first!")
-             (json-error-response "must-draw" "Draw a card first!"))
+             (bump-state-version game)
+             (json-error-response "must-draw" "Draw a card first!"
+                                  :browser-id browserId :requested-game-id gameId :include-state t))
             ((player-has-discarded p)
              (setf (game-message game) "Cannot play to stack after discarding!")
-             (json-error-response "already-discarded" "Cannot play to stack after discarding!"))
+             (bump-state-version game)
+             (json-error-response "already-discarded" "Cannot play to stack after discarding!"
+                                  :browser-id browserId :requested-game-id gameId :include-state t))
             (t
              (let* ((idx (when (non-empty-string-p cardIdx)
                            (ignore-errors (parse-integer (trim-string cardIdx) :junk-allowed nil))))
                     (hand (player-hand p)))
                (if (or (null idx) (< idx 0) (>= idx (length hand)))
-                   (json-error-response "invalid-card" "Invalid card selection.")
+                   (json-error-response "invalid-card" "Invalid card selection."
+                                        :browser-id browserId :requested-game-id gameId :include-state t)
                    (let* ((c (nth idx hand))
                           (is-joker (string= (card-rank c) "JOKER"))
                           (top-card (first (player-stack p))))
+                     (when (and (non-empty-string-p cardRank)
+                                (or (not (string-equal (card-rank c) (trim-string cardRank)))
+                                    (and (non-empty-string-p cardSuit)
+                                         (not (string-equal (card-suit c) (trim-string cardSuit))))))
+                       (return-from api-play
+                         (json-error-response "stale-hand" "Your hand just updated — tap the card again."
+                                              :browser-id browserId :requested-game-id gameId :include-state t)))
                      (if (and is-joker (not top-card))
                          (progn
                            (setf (game-message game) "Cannot start a stack with a Joker!")
-                           (json-error-response "invalid-play" "Cannot start a stack with a Joker!"))
+                           (bump-state-version game)
+                           (json-error-response "invalid-play" "Cannot start a stack with a Joker!"
+                                                :browser-id browserId :requested-game-id gameId :include-state t))
                          (let ((proposed-joker-val
                                  (if (and is-joker jokerval (not (string= jokerval "")))
                                      (string-upcase jokerval)
@@ -2477,22 +2705,31 @@
                              ((and is-joker (or (null proposed-joker-val)
                                                 (member proposed-joker-val '("ACE" "TWO" "KING") :test #'string=)))
                               (setf (game-message game) "Cannot use Joker as 2, Ace, or King!")
-                              (json-error-response "invalid-play" "Cannot use Joker as 2, Ace, or King!"))
+                              (bump-state-version game)
+                              (json-error-response "invalid-play" "Cannot use Joker as 2, Ace, or King!"
+                                                   :browser-id browserId :requested-game-id gameId :include-state t))
                              ((not (can-play-on top-card c (player-joker-val p) proposed-joker-val))
                               (setf (game-message game) "Invalid play!")
-                              (json-error-response "invalid-play" "Invalid play!"))
+                              (bump-state-version game)
+                              (json-error-response "invalid-play" "Invalid play!"
+                                                   :browser-id browserId :requested-game-id gameId :include-state t))
                              (t
                               (setf (player-hand p) (append (subseq hand 0 idx) (subseq hand (1+ idx))))
+                              (if is-joker
+                                  (setf (card-joker-as c) proposed-joker-val)
+                                  (reset-card-joker c))
                               (push c (player-stack p))
-                              (when is-joker
-                                (setf (player-joker-val p) proposed-joker-val))
+                              (sync-player-top-joker-val p)
                               (setf (player-has-played-to-stack p) t)
-                              (setf (game-message game) (format nil "~A played ~A to stack." (player-name p) (card-rank c)))
+                              (setf (game-message game)
+                                    (if is-joker
+                                        (format nil "~A played JOKER (as ~A) to stack." (player-name p) proposed-joker-val)
+                                        (format nil "~A played ~A to stack." (player-name p) (card-rank c))))
                               (when (string= (card-rank c) "ACE")
                                 (setf (game-over game) t)
                                 (setf (game-message game) (format nil "~A Wins!" (player-name p))))
                               (save-history game)
-                              (encode-json-to-string '((:status . "ok")))))))))))))))))
+                              (json-ok-with-state browserId :requested-game-id gameId)))))))))))))))
 
 (define-easy-handler (api-skip :uri "/api/skip") (player browserId gameId)
   (setf (content-type*) "application/json")
@@ -2509,21 +2746,28 @@
                                             :require-no-effect t)
           (cond
             ((null p)
-             (json-error-response reason msg))
+             (json-error-response reason msg :browser-id browserId :requested-game-id gameId :include-state t))
             ((not (player-has-drawn p))
              (setf (game-message game) "Draw a card first!")
-             (json-error-response "must-draw" "Draw a card first!"))
+             (bump-state-version game)
+             (json-error-response "must-draw" "Draw a card first!"
+                                  :browser-id browserId :requested-game-id gameId :include-state t))
             (t
-             (setf (game-message game) (format nil "~A skipped their turn." (player-name p)))
+             (setf (game-message game)
+                   (if (player-has-played-to-stack p)
+                       (format nil "~A ended their turn." (player-name p))
+                       (format nil "~A skipped their turn." (player-name p))))
              (advance-turn game)
              (save-history game)
-             (encode-json-to-string '((:status . "ok"))))))))))
+             (json-ok-with-state browserId :requested-game-id gameId))))))))
 
-(define-easy-handler (api-discard :uri "/api/discard") (player cardIdx browserId gameId)
+(define-easy-handler (api-discard :uri "/api/discard") (player cardIdx cardRank cardSuit browserId gameId)
   (setf (content-type*) "application/json")
   (setf (header-out :cache-control) "no-store")
   (let ((player (or player (req-param "player")))
         (cardIdx (or cardIdx (req-param "cardIdx")))
+        (cardRank (or cardRank (req-param "cardRank")))
+        (cardSuit (or cardSuit (req-param "cardSuit")))
         (browserId (or browserId (req-param "browserId")))
         (gameId (or gameId (req-param "gameId"))))
     (bt:with-lock-held (*game-lock*)
@@ -2535,26 +2779,39 @@
                                             :require-no-effect t)
           (cond
             ((null p)
-             (json-error-response reason msg))
+             (json-error-response reason msg :browser-id browserId :requested-game-id gameId :include-state t))
             ((not (player-has-drawn p))
              (setf (game-message game) "Draw a card first!")
-             (json-error-response "must-draw" "Draw a card first!"))
+             (bump-state-version game)
+             (json-error-response "must-draw" "Draw a card first!"
+                                  :browser-id browserId :requested-game-id gameId :include-state t))
             ((player-has-played-to-stack p)
              (setf (game-message game) "Cannot discard after playing to stack!")
-             (json-error-response "already-played" "Cannot discard after playing to stack!"))
+             (bump-state-version game)
+             (json-error-response "already-played" "Cannot discard after playing to stack!"
+                                  :browser-id browserId :requested-game-id gameId :include-state t))
             ((player-has-discarded p)
-             (json-error-response "already-discarded" "Already discarded this turn."))
+             (json-error-response "already-discarded" "Already discarded this turn."
+                                  :browser-id browserId :requested-game-id gameId :include-state t))
             (t
              (let* ((idx (when (non-empty-string-p cardIdx)
                            (ignore-errors (parse-integer (trim-string cardIdx) :junk-allowed nil))))
                     (hand (player-hand p)))
                (if (or (null idx) (< idx 0) (>= idx (length hand)))
-                   (json-error-response "invalid-card" "Invalid card selection.")
+                   (json-error-response "invalid-card" "Invalid card selection."
+                                        :browser-id browserId :requested-game-id gameId :include-state t)
                    (let ((c (nth idx hand)))
+                     (when (and (non-empty-string-p cardRank)
+                                (or (not (string-equal (card-rank c) (trim-string cardRank)))
+                                    (and (non-empty-string-p cardSuit)
+                                         (not (string-equal (card-suit c) (trim-string cardSuit))))))
+                       (return-from api-discard
+                         (json-error-response "stale-hand" "Your hand just updated — tap the card again."
+                                              :browser-id browserId :requested-game-id gameId :include-state t)))
                      (setf (player-has-discarded p) t)
                      (handle-discard game p c)
                      (save-history game)
-                     (encode-json-to-string '((:status . "ok")))))))))))))
+                     (json-ok-with-state browserId :requested-game-id gameId)))))))))))
 
 (define-easy-handler (api-resolve-effect :uri "/api/resolve-effect") (browserId gameId)
   (setf (content-type*) "application/json")
@@ -2569,18 +2826,28 @@
              (req-browser-id (if (non-empty-string-p browserId) browserId (cdr (assoc :browser-id json))))
              (game (resolve-viewed-game req-browser-id req-game-id)))
         (if (or (null game) (game-over game) (null (game-effect-state game)))
-            (json-error-response "no-effect" "No active card ability to resolve.")
+            (json-error-response "no-effect" "No active card ability to resolve."
+                                 :browser-id req-browser-id :requested-game-id req-game-id :include-state t)
             (let* ((player-id (cdr (assoc :player json)))
                    (effect (game-effect-state game))
                    (effect-owner-id (cdr (assoc :player effect)))
-                   (type (cdr (assoc :type effect))))
+                   (type (cdr (assoc :type effect)))
+                   (choice (cdr (assoc :choice json))))
               (multiple-value-bind (p reason msg)
                   (resolve-authorized-turn-player game (or player-id effect-owner-id) req-browser-id)
                 (cond
                   ((null p)
-                   (json-error-response reason msg))
+                   (json-error-response reason msg :browser-id req-browser-id :requested-game-id req-game-id :include-state t))
                   ((not (string= (player-id p) effect-owner-id))
-                   (json-error-response "unauthorized" "Wait for the active player to resolve their ability."))
+                   (json-error-response "unauthorized" "Wait for the active player to resolve their ability."
+                                        :browser-id req-browser-id :requested-game-id req-game-id :include-state t))
+                  ((and (stringp choice) (string-equal choice "SKIP")
+                        (member type '("SEVEN" "EIGHT" "TEN" "JOKER") :test #'string=))
+                   (setf (game-message game) (format nil "~A skipped the ~A ability." (player-name p) type))
+                   (setf (game-effect-state game) nil)
+                   (advance-turn game)
+                   (save-history game)
+                   (json-ok-with-state req-browser-id :requested-game-id req-game-id))
                   (t
                    (cond
                      ((string= type "SEVEN")
@@ -2589,86 +2856,172 @@
                              (target-p (find target-id (game-players game) :key #'player-id :test #'string=))
                              (c (when (and (integerp card-idx) (>= card-idx 0) (< card-idx (length (player-hand p))))
                                   (nth card-idx (player-hand p)))))
-                        (when (and target-p c)
-                          (if (or (string= (card-rank c) "ACE") (string= (card-rank c) "JOKER"))
-                              (progn
-                                (setf (game-message game) "Cannot give an Ace or Joker with a 7!")
-                                (return-from api-resolve-effect
-                                  (json-error-response "invalid-play" "Cannot give an Ace or Joker with a 7!")))
-                              (progn
-                                (setf (player-hand p) (remove c (player-hand p) :count 1 :test #'eq))
-                                (push c (player-stack target-p))
-                                (setf (game-message game) (format nil "~A ruined ~A's stack with ~A!" (player-name p) (player-name target-p) (card-rank c))))))))
+                        (cond
+                          ((or (null target-p) (string= (player-id target-p) (player-id p)))
+                           (return-from api-resolve-effect
+                             (json-error-response "invalid-target" "Choose an opponent to place the card on."
+                                                  :browser-id req-browser-id :requested-game-id req-game-id :include-state t)))
+                          ((null c)
+                           (return-from api-resolve-effect
+                             (json-error-response "invalid-card" "Select a card from your hand first."
+                                                  :browser-id req-browser-id :requested-game-id req-game-id :include-state t)))
+                          ((or (string= (card-rank c) "ACE") (string= (card-rank c) "JOKER"))
+                           (setf (game-message game) "Cannot give an Ace or Joker with a 7!")
+                           (bump-state-version game)
+                           (return-from api-resolve-effect
+                             (json-error-response "invalid-play" "Cannot give an Ace or Joker with a 7!"
+                                                  :browser-id req-browser-id :requested-game-id req-game-id :include-state t)))
+                          (t
+                           (setf (player-hand p) (remove c (player-hand p) :count 1 :test #'eq))
+                           (reset-card-joker c)
+                           (push c (player-stack target-p))
+                           (sync-player-top-joker-val target-p)
+                           (setf (game-message game) (format nil "~A ruined ~A's stack with ~A!" (player-name p) (player-name target-p) (card-rank c)))))))
                      ((string= type "EIGHT")
                       (let* ((target-id (cdr (assoc :target-id json)))
-                             (target-p (find target-id (game-players game) :key #'player-id :test #'string=))
-                             (choice (cdr (assoc :choice json))))
-                        (when target-p
-                          (cond
-                            ((string= choice "HAND")
-                             (let ((h (player-hand target-p)))
-                               (when h
+                             (target-p (find target-id (game-players game) :key #'player-id :test #'string=)))
+                        (when (or (null target-p) (string= (player-id target-p) (player-id p)))
+                          (return-from api-resolve-effect
+                            (json-error-response "invalid-target" "Choose an opponent to steal from."
+                                                 :browser-id req-browser-id :requested-game-id req-game-id :include-state t)))
+                        (cond
+                          ((and (stringp choice) (string= choice "HAND"))
+                           (let ((h (player-hand target-p)))
+                             (if h
                                  (let ((c (nth (random (length h)) h)))
                                    (setf (player-hand target-p) (remove c h :count 1 :test #'eq))
                                    (push c (player-hand p))
-                                   (setf (game-message game) (format nil "~A stole a card from ~A!" (player-name p) (player-name target-p)))))))
-                            ((string= choice "STACK")
-                             (if (> (length (player-stack target-p)) 1)
-                                 (let ((c (pop (player-stack target-p))))
+                                   (setf (game-message game) (format nil "~A stole a card from ~A!" (player-name p) (player-name target-p))))
+                                 (when (any-valid-eight-target-p game p)
+                                   (return-from api-resolve-effect
+                                     (json-error-response "invalid-choice" "That opponent's hand is empty — pick another option."
+                                                          :browser-id req-browser-id :requested-game-id req-game-id :include-state t))))))
+                          ((and (stringp choice) (string= choice "STACK"))
+                           (if (> (length (player-stack target-p)) 1)
+                               (let ((c (pop (player-stack target-p))))
+                                 (when c
+                                   (reset-card-joker c)
+                                   (sync-player-top-joker-val target-p)
+                                   (push c (player-hand p))
+                                   (setf (game-message game) (format nil "~A stole from ~A's stack!" (player-name p) (player-name target-p)))))
+                               (when (any-valid-eight-target-p game p)
+                                 (return-from api-resolve-effect
+                                   (json-error-response "invalid-choice" "Nothing to steal from that stack — pick another option."
+                                                        :browser-id req-browser-id :requested-game-id req-game-id :include-state t)))))
+                          ((and (stringp choice) (string= choice "DISCARD"))
+                           (let ((d (player-discard target-p)))
+                             (if d
+                                 (let ((c (pop (player-discard target-p))))
                                    (when c
+                                     (reset-card-joker c)
                                      (push c (player-hand p))
-                                     (setf (game-message game) (format nil "~A stole from ~A's stack!" (player-name p) (player-name target-p)))))
-                                 (setf (game-message game) (format nil "~A couldn't take the last card from ~A's stack!" (player-name p) (player-name target-p)))))
-                            ((string= choice "DISCARD")
-                             (let ((c (pop (player-discard target-p))))
-                               (when c
-                                 (push c (player-hand p))
-                                 (setf (game-message game) (format nil "~A stole from ~A's discard!" (player-name p) (player-name target-p))))))))))
+                                     (setf (game-message game) (format nil "~A stole from ~A's discard!" (player-name p) (player-name target-p)))))
+                                 (when (any-valid-eight-target-p game p)
+                                   (return-from api-resolve-effect
+                                     (json-error-response "invalid-choice" "Nothing to steal from that discard — pick another option."
+                                                          :browser-id req-browser-id :requested-game-id req-game-id :include-state t))))))
+                          (t
+                           (return-from api-resolve-effect
+                             (json-error-response "invalid-choice" "Choose Hand, Stack, or Discard."
+                                                  :browser-id req-browser-id :requested-game-id req-game-id :include-state t))))))
                      ((string= type "TEN")
                       (let* ((target-id (cdr (assoc :target-id json)))
-                             (target-p (find target-id (game-players game) :key #'player-id :test #'string=))
-                             (choice (cdr (assoc :choice json))))
-                        (when target-p
-                          (when (and (string= choice "STACK") (top-four-in-order-p (player-stack target-p)))
-                            (dotimes (i 3)
-                              (let ((c (pop (player-stack target-p))))
-                                (when c (push c (player-hand p)))))
-                            (setf (game-message game) (format nil "~A took 3 cards from ~A's stack!" (player-name p) (player-name target-p)))))))
+                             (target-p (find target-id (game-players game) :key #'player-id :test #'string=)))
+                        (if (and target-p
+                                 (not (string= (player-id target-p) (player-id p)))
+                                 (stringp choice)
+                                 (string= choice "STACK")
+                                 (top-four-in-order-p (player-stack target-p)))
+                            (progn
+                              (dotimes (i 3)
+                                (let ((c (pop (player-stack target-p))))
+                                  (when c
+                                    (reset-card-joker c)
+                                    (push c (player-hand p)))))
+                              (sync-player-top-joker-val target-p)
+                              (setf (game-message game) (format nil "~A took 3 cards from ~A's stack!" (player-name p) (player-name target-p))))
+                            (when (any-valid-ten-target-p game p)
+                              (return-from api-resolve-effect
+                                (json-error-response "invalid-target" "Target does not have 4 sequential stack cards."
+                                                     :browser-id req-browser-id :requested-game-id req-game-id :include-state t))))))
                      ((string= type "QUEEN")
                       (apply-queen-resolution game p effect json))
                      ((string= type "JOKER")
-                      (let* ((choice (cdr (assoc :choice json)))
-                             (card-idx-1 (cdr (assoc :card-idx-1 json)))
+                      (let* ((card-idx-1 (cdr (assoc :card-idx-1 json)))
                              (card-idx-2 (cdr (assoc :card-idx-2 json)))
                              (d (player-discard p)))
                         (cond
-                          ((string= choice "HAND")
-                           (let ((c (when (and (integerp card-idx-1) (>= card-idx-1 0) (< card-idx-1 (length d)))
+                          ((and (stringp choice) (string= choice "HAND"))
+                           (let ((c (when (and (integerp card-idx-1) (>= card-idx-1 1) (< card-idx-1 (length d)))
                                       (nth card-idx-1 d))))
-                             (when c
-                               (setf (player-discard p) (remove c d :count 1 :test #'eq))
-                               (push c (player-hand p))
-                               (setf (game-message game) (format nil "~A returned a discard to hand." (player-name p))))))
-                          ((string= choice "STACK")
-                           (let ((c1 (when (and (integerp card-idx-1) (>= card-idx-1 0) (< card-idx-1 (length d)))
-                                       (nth card-idx-1 d)))
-                                 (c2 (when (and (integerp card-idx-2) (>= card-idx-2 0) (< card-idx-2 (length d)))
-                                       (nth card-idx-2 d))))
-                             (when c2
-                               (setf (player-discard p) (remove c2 (player-discard p) :count 1 :test #'eq))
-                               (push c2 (player-stack p)))
-                             (when c1
-                               (setf (player-discard p) (remove c1 (player-discard p) :count 1 :test #'eq))
-                               (push c1 (player-stack p)))
-                             (setf (game-message game) (format nil "~A returned discards to stack." (player-name p)))))))))
+                             (if (null c)
+                                 (return-from api-resolve-effect
+                                   (json-error-response "invalid-card" "Pick a prior card from your discard pile (not the Joker just discarded)."
+                                                        :browser-id req-browser-id :requested-game-id req-game-id :include-state t))
+                                 (progn
+                                   (setf (player-discard p) (remove c d :count 1 :test #'eq))
+                                   (reset-card-joker c)
+                                   (push c (player-hand p))
+                                   (setf (game-message game) (format nil "~A returned a discard to hand." (player-name p)))))))
+                          ((and (stringp choice) (string= choice "STACK"))
+                           (when (or (not (integerp card-idx-1)) (not (integerp card-idx-2))
+                                     (< card-idx-1 1) (< card-idx-2 1)
+                                     (>= card-idx-1 (length d)) (>= card-idx-2 (length d))
+                                     (= card-idx-1 card-idx-2))
+                             (return-from api-resolve-effect
+                               (json-error-response "invalid-card" "Select 2 different prior cards from your discard pile."
+                                                    :browser-id req-browser-id :requested-game-id req-game-id :include-state t)))
+                           (let* ((c1 (nth card-idx-1 d))
+                                  (c2 (nth card-idx-2 d))
+                                  (top-card (first (player-stack p)))
+                                  (top-jval (player-joker-val p)))
+                             (multiple-value-bind (ok1 fj1 sj1)
+                                 (try-joker-stack-pair top-card top-jval c1 c2)
+                               (let ((first-c nil) (second-c nil) (first-j nil) (second-j nil))
+                                 (if ok1
+                                     (setf first-c c1 second-c c2 first-j fj1 second-j sj1)
+                                     (multiple-value-bind (ok2 fj2 sj2)
+                                         (try-joker-stack-pair top-card top-jval c2 c1)
+                                       (if ok2
+                                           (setf first-c c2 second-c c1 first-j fj2 second-j sj2)
+                                           (return-from api-resolve-effect
+                                             (json-error-response "invalid-play"
+                                                                  "Those 2 discard cards cannot be played sequentially onto your stack!"
+                                                                  :browser-id req-browser-id
+                                                                  :requested-game-id req-game-id
+                                                                  :include-state t)))))
+                                 (setf (player-discard p)
+                                       (remove second-c (remove first-c (player-discard p) :count 1 :test #'eq) :count 1 :test #'eq))
+                                 (if (string= (card-rank first-c) "JOKER")
+                                     (setf (card-joker-as first-c) first-j)
+                                     (reset-card-joker first-c))
+                                 (push first-c (player-stack p))
+                                 (if (string= (card-rank second-c) "JOKER")
+                                     (setf (card-joker-as second-c) second-j)
+                                     (reset-card-joker second-c))
+                                 (push second-c (player-stack p))
+                                 (sync-player-top-joker-val p)
+                                 (setf (game-message game)
+                                       (format nil "~A recovered ~A and ~A to their stack!"
+                                               (player-name p)
+                                               (if (string= (card-rank first-c) "JOKER")
+                                                   (format nil "JOKER (as ~A)" first-j)
+                                                   (card-rank first-c))
+                                               (if (string= (card-rank second-c) "JOKER")
+                                                   (format nil "JOKER (as ~A)" second-j)
+                                                   (card-rank second-c))))
+                                 (when (string= (card-rank second-c) "ACE")
+                                   (setf (game-over game) t)
+                                   (setf (game-message game) (format nil "~A Wins!" (player-name p))))))))
+                          (t
+                           (return-from api-resolve-effect
+                             (json-error-response "invalid-choice" "Select 1 card for hand or 2 sequential cards for stack."
+                                                  :browser-id req-browser-id :requested-game-id req-game-id :include-state t)))))))
                    (setf (game-effect-state game) nil)
-                   (advance-turn game)
+                   (unless (game-over game)
+                     (advance-turn game))
                    (save-history game)
-                   (encode-json-to-string '((:status . "ok"))))))))))))
-
-(define-easy-handler (root-route :uri "/") ()
-  (setf (header-out :cache-control) "no-store")
-  (handle-static-file (merge-pathnames "public/index.html" *default-pathname-defaults*)))
+                   (json-ok-with-state req-browser-id :requested-game-id req-game-id))))))))))
 
 (define-easy-handler (api-history :uri "/api/history") (browserId gameId)
   (setf (content-type*) "application/json")
@@ -2709,10 +3062,8 @@
               (when err
                 (return-from api-start (json-error-response "lobby-join-failed" err)))
               (let ((state (create-and-register-game (list member) cpus spd :cpu-levels levels :cpu-avg-level avg-level)))
-                (with-output-to-string (stream)
-                  (with-object (stream)
-                    (encode-object-member "status" "ok" stream)
-                    (encode-object-member "gameId" (game-id state) stream)))))
+                (json-ok-with-state browserId
+                                    :extra-alist (list (cons "gameId" (game-id state))))))
             (let ((state (create-and-register-game name cpus spd :cpu-levels levels :cpu-avg-level avg-level)))
               (with-output-to-string (stream)
                 (with-object (stream)
@@ -2751,39 +3102,84 @@
                                                      (format nil "Rematch (~A CPU~P, ~,1Fs speed~A). "
                                                              (max 1 cpu-count) (max 1 cpu-count) spd
                                                              (format-cpu-level-note (max 1 cpu-count) lvls prev-avg))))))
-                    (with-output-to-string (stream)
-                      (with-object (stream)
-                        (encode-object-member "status" "ok" stream)
-                        (encode-object-member "gameStarted" t stream)
-                        (encode-object-member "gameId" (game-id new-state) stream))))
+                    (json-ok-with-state browserId
+                                        :extra-alist (list (cons "gameStarted" t)
+                                                           (cons "gameId" (game-id new-state)))))
                   (if (null caller)
                       (json-error-response "not-registered" "Register first to post a rematch offer.")
-                      (progn
+                      (let* ((cid (lobby-member-id caller))
+                             (prev-human-member-ids
+                               (loop for hp in prev-humans
+                                     for m = (find-lobby-member-by-browser (player-browser-id hp))
+                                     when m collect (lobby-member-id m)))
+                             (existing-offer
+                               (find-if (lambda (o)
+                                          (and (member (offer-creator-id o) prev-human-member-ids :test #'string=)
+                                               (not (string= (offer-creator-id o) cid))
+                                               (not (member cid (offer-joined-ids o) :test #'string=))
+                                               (or (null (offer-target-ids o))
+                                                   (member cid (offer-target-ids o) :test #'string=))))
+                                        *game-offers*)))
                         (setf (lobby-member-active-game-id caller) nil)
-                        (remove-member-from-all-offers (lobby-member-id caller))
-                        (let* ((target-ids (loop for hp in prev-humans
-                                                 for m = (find-lobby-member-by-browser (player-browser-id hp))
-                                                 when m collect (lobby-member-id m)))
-                               (offer (make-instance 'game-offer
-                                                     :id *next-offer-id*
-                                                     :creator-id (lobby-member-id caller)
-                                                     :human-seats (max 2 (length prev-humans))
-                                                     :joined-ids (list (lobby-member-id caller))
-                                                     :cpu-count cpu-count
-                                                     :cpu-speed spd
-                                                     :cpu-levels lvls
-                                                     :cpu-avg-level prev-avg
-                                                     :target-ids (when (> (length target-ids) 1) target-ids))))
-                          (incf *next-offer-id*)
-                          (push offer *game-offers*)
-                          (setf *game-offers* (sort *game-offers* #'< :key #'offer-id))
-                          (incf *lobby-version*)
-                          (with-output-to-string (stream)
-                            (with-object (stream)
-                              (encode-object-member "status" "ok" stream)
-                              (encode-object-member "gameStarted" nil stream)
-                              (encode-object-member "rematchOfferCreated" t stream)
-                              (encode-object-member "offerId" (offer-id offer) stream)))))))))))))
+                        (if existing-offer
+                            (progn
+                              (setf *game-offers*
+                                    (remove-if (lambda (o)
+                                                 (and (not (eq o existing-offer))
+                                                      (string= (offer-creator-id o) cid)))
+                                               *game-offers*))
+                              (dolist (o *game-offers*)
+                                (when (and (not (eq o existing-offer))
+                                           (member cid (offer-joined-ids o) :test #'string=))
+                                  (setf (offer-joined-ids o) (remove cid (offer-joined-ids o) :test #'string=))))
+                              (setf (offer-joined-ids existing-offer)
+                                    (append (offer-joined-ids existing-offer) (list cid)))
+                              (let ((joined-members (valid-offer-joined-members existing-offer)))
+                                (if (>= (length joined-members) (offer-human-seats existing-offer))
+                                    (let* ((ecpus (offer-cpu-count existing-offer))
+                                           (espd (offer-cpu-speed existing-offer))
+                                           (elvls (offer-cpu-levels existing-offer))
+                                           (eavg (offer-cpu-avg-level existing-offer)))
+                                      (setf *game-offers* (remove existing-offer *game-offers* :test #'eq))
+                                      (let ((new-state (create-and-register-game
+                                                        joined-members
+                                                        ecpus
+                                                        espd
+                                                        :cpu-levels elvls
+                                                        :cpu-avg-level eavg
+                                                        :start-note (format nil "Rematch started (~A CPU~P, ~,1Fs speed~A). "
+                                                                            ecpus ecpus espd
+                                                                            (format-cpu-level-note ecpus elvls eavg)))))
+                                        (json-ok-with-state browserId
+                                                            :extra-alist (list (cons "gameStarted" t)
+                                                                               (cons "gameId" (game-id new-state))))))
+                                    (progn
+                                      (incf *lobby-version*)
+                                      (json-ok-with-state browserId
+                                                          :extra-alist (list (cons "gameStarted" nil)
+                                                                             (cons "rematchOfferJoined" t)
+                                                                             (cons "offerId" (offer-id existing-offer))))))))
+                            (progn
+                              (remove-member-from-all-offers cid)
+                              (let ((offer (make-instance 'game-offer
+                                                          :id *next-offer-id*
+                                                          :creator-id cid
+                                                          :human-seats (max 2 (length prev-humans))
+                                                          :joined-ids (list cid)
+                                                          :cpu-count cpu-count
+                                                          :cpu-speed spd
+                                                          :cpu-levels lvls
+                                                          :cpu-avg-level prev-avg
+                                                          :target-ids (when (> (length prev-human-member-ids) 1)
+                                                                        prev-human-member-ids))))
+                                (incf *next-offer-id*)
+                                (push offer *game-offers*)
+                                (setf *game-offers* (sort *game-offers* #'< :key #'offer-id))
+                                (incf *lobby-version*)
+                                (json-ok-with-state browserId
+                                                    :extra-alist (list (cons "gameStarted" nil)
+                                                                       (cons "rematchOfferCreated" t)
+                                                                       (cons "offerId" (offer-id offer))))))))))))))))
 
 (defun leave-game-for-browser (browser-id requested-game-id)
   (let* ((caller (find-lobby-member-by-browser browser-id))
@@ -2819,7 +3215,7 @@
     (bt:with-lock-held (*game-lock*)
       (touch-browser-presence browserId)
       (leave-game-for-browser browserId gameId)
-      (encode-json-to-string '((:status . "ok"))))))
+      (json-ok-with-state browserId))))
 
 (define-easy-handler (api-quit :uri "/api/quit") (browserId gameId)
   (setf (content-type*) "application/json")
@@ -2829,12 +3225,133 @@
     (bt:with-lock-held (*game-lock*)
       (touch-browser-presence browserId)
       (leave-game-for-browser browserId gameId)
-      (encode-json-to-string '((:status . "ok"))))))
+      (json-ok-with-state browserId))))
 
 (define-easy-handler (api-reload :uri "/api/reload") ()
   (setf (content-type*) "application/json")
   (load "server.lisp")
   (encode-json-to-string '((:status . "reloaded"))))
+
+;;; --- In-Memory Gzipped Static Asset Cache & Acceptor ---
+(defvar *static-asset-cache* (make-hash-table :test #'equal))
+
+(defun asset-extension (pathname)
+  (let ((type (pathname-type pathname)))
+    (if type (string-downcase type) "")))
+
+(defun asset-mime-type (ext)
+  (cond
+    ((string= ext "html") "text/html; charset=utf-8")
+    ((string= ext "css")  "text/css; charset=utf-8")
+    ((string= ext "js")   "application/javascript; charset=utf-8")
+    ((string= ext "svg")  "image/svg+xml")
+    ((string= ext "png")  "image/png")
+    ((string= ext "bin")  "application/octet-stream")
+    ((string= ext "json") "application/json; charset=utf-8")
+    (t "application/octet-stream")))
+
+(defun asset-compressible-p (ext)
+  (member ext '("html" "css" "js" "svg" "bin" "json") :test #'string=))
+
+(defun read-file-octets (pathname)
+  (with-open-file (in pathname :direction :input :element-type '(unsigned-byte 8))
+    (let* ((len (file-length in))
+           (buf (make-array len :element-type '(unsigned-byte 8))))
+      (read-sequence buf in)
+      buf)))
+
+(defun ensure-gzip-octets (pathname raw-octets compressible-p)
+  (when compressible-p
+    (let* ((src-str (namestring pathname))
+           (gz-str (concatenate 'string src-str ".gz"))
+           (gz-path (pathname gz-str))
+           (src-date (or (file-write-date pathname) 0))
+           (gz-exists (probe-file gz-path))
+           (gz-date (when gz-exists (or (file-write-date gz-path) 0))))
+      (when (or (null gz-exists) (< gz-date src-date))
+        (ignore-errors
+          (uiop:run-program (list "gzip" "-9" "-k" "-f" src-str))))
+      (when (probe-file gz-path)
+        (let ((gz-octets (read-file-octets gz-path)))
+          (when (< (length gz-octets) (length raw-octets))
+            gz-octets))))))
+
+(defun collect-public-files (root-dir)
+  (let ((results nil))
+    (labels ((walk (dir)
+               (dolist (entry (uiop:directory-files dir))
+                 (push entry results))
+               (dolist (sub (uiop:subdirectories dir))
+                 (walk sub))))
+      (walk root-dir))
+    results))
+
+(defun populate-static-asset-cache ()
+  (let* ((public-root (truename (merge-pathnames "public/" *default-pathname-defaults*)))
+         (root-str (namestring public-root))
+         (root-len (length root-str))
+         (new-cache (make-hash-table :test #'equal)))
+    (dolist (path (collect-public-files public-root))
+      (let* ((full-str (namestring (truename path)))
+             (ext (asset-extension path)))
+        (when (and (not (string= ext "gz"))
+                   (>= (length full-str) root-len)
+                   (string= root-str (subseq full-str 0 root-len)))
+          (let* ((rel (subseq full-str root-len))
+                 (uri (concatenate 'string "/" rel))
+                 (raw (read-file-octets path))
+                 (gz (ensure-gzip-octets path raw (asset-compressible-p ext)))
+                 (mtime (or (file-write-date path) 0))
+                 (etag (format nil "\"~X-~X\"" (length raw) mtime))
+                 (is-html (or (string= uri "/") (string= uri "/index.html")))
+                 (entry (list :raw raw
+                              :gz gz
+                              :mime (asset-mime-type ext)
+                              :etag etag
+                              :is-html is-html)))
+            (setf (gethash uri new-cache) entry)
+            (when (string= uri "/index.html")
+              (setf (gethash "/" new-cache) entry))))))
+    (setf *static-asset-cache* new-cache)))
+
+(defclass aces-acceptor (easy-acceptor)
+  ()
+  (:default-initargs :access-log-destination nil))
+
+(defmethod acceptor-dispatch-request :around ((acceptor aces-acceptor) request)
+  (let ((method (request-method request))
+        (path (script-name request)))
+    (if (and (member method '(:get :head))
+             (not (starts-with-subseq "/api/" path)))
+        (let ((entry (gethash path *static-asset-cache*)))
+          (if entry
+              (let* ((is-html (getf entry :is-html))
+                     (qstr (query-string request))
+                     (cache-hdr (cond
+                                  (is-html "no-cache")
+                                  ((or (starts-with-subseq "/images/" path)
+                                       (non-empty-string-p qstr))
+                                   "public, max-age=31536000, immutable")
+                                  (t "public, max-age=86400")))
+                     (etag (getf entry :etag))
+                     (gz (getf entry :gz))
+                     (inm (header-in :if-none-match request)))
+                (setf (header-out :cache-control) cache-hdr)
+                (setf (header-out :etag) etag)
+                (when gz
+                  (setf (header-out :vary) "Accept-Encoding"))
+                (when (and inm (search etag inm :test #'char=))
+                  (setf (return-code*) +http-not-modified+)
+                  (abort-request-handler))
+                (setf (content-type*) (getf entry :mime))
+                (let ((ae (or (header-in :accept-encoding request) "")))
+                  (if (and gz (search "gzip" ae :test #'char-equal))
+                      (progn
+                        (setf (header-out :content-encoding) "gzip")
+                        gz)
+                      (getf entry :raw))))
+              (call-next-method)))
+        (call-next-method))))
 
 ;;; --- Server Control ---
 (defvar *server* nil)
@@ -2847,17 +3364,21 @@
 (defun start-server (&optional port)
   (let ((listen-port (or port (parse-port-env 8080))))
     (setf *random-state* (make-random-state t))
+    (populate-static-asset-cache)
     (when *server* (stop *server*))
-    (setf *server* (make-instance 'easy-acceptor
+    (setf *server* (make-instance 'aces-acceptor
                                   :address "0.0.0.0"
                                   :port listen-port
-                                  :document-root #P"public/"))
+                                  :document-root #P"public/"
+                                  :access-log-destination nil))
     (start *server*)
     (ensure-cpu-timer-thread)
-    (format t "Server started on 0.0.0.0:~A~%" listen-port)
+    (format t "Server started on 0.0.0.0:~A (~D cached static routes)~%"
+            listen-port (hash-table-count *static-asset-cache*))
     (force-output)))
 
 (when *server*
+  (populate-static-asset-cache)
   (ensure-cpu-timer-thread))
 
 

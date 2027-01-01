@@ -3,7 +3,12 @@
   (unless ql-setup
     (error "Quicklisp setup.lisp not found"))
   (load ql-setup))
-(load "server.lisp")
+(let ((fasl (probe-file "server.fasl"))
+      (src (probe-file "server.lisp")))
+  (if (and #+sbcl t #-sbcl nil
+           fasl src (>= (file-write-date fasl) (file-write-date src)))
+      (load fasl)
+      (load "server.lisp")))
 (aces-game::start-server)
 (loop
   (handler-case

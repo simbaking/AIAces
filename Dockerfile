@@ -24,9 +24,10 @@ RUN sbcl --non-interactive \
 COPY server.lisp run.lisp ./
 COPY public ./public
 
-RUN sbcl --non-interactive \
-    --load /root/quicklisp/setup.lisp \
-    --eval '(load "server.lisp")'
+RUN gzip -9 -k -f public/index.html public/css/style.css public/js/app2.js public/images/cards/card-back.svg \
+    && sbcl --non-interactive \
+        --load /root/quicklisp/setup.lisp \
+        --eval '(multiple-value-bind (out warn fail) (compile-file "server.lisp") (declare (ignore out warn)) (when fail (sb-ext:exit :code 1)))'
 
 ENV PORT=10000
 EXPOSE 10000
