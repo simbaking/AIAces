@@ -360,11 +360,11 @@ body {
 }
 
 .turn-dir-badge.cw #turnDirIcon {
-    transform: rotate(0deg);
+    animation: spinCW 6s linear infinite;
 }
 
 .turn-dir-badge.ccw #turnDirIcon {
-    transform: rotate(-180deg);
+    animation: spinCCW 6s linear infinite;
 }
 
 /* Time Travel Controls */
@@ -590,7 +590,7 @@ body {
     height: 100%;
     display: block;
     transform-origin: center center;
-    animation: spinCW 20s linear infinite;
+    animation: spinCW 16s linear infinite;
     will-change: transform;
 }
 
