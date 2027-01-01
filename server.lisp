@@ -1119,14 +1119,359 @@
        (advance-turn state)))))
 
 ;;; --- New Cognitive Hierarchy CPU Logic ---
+(defun valid-joker-rank-names ()
+  '("THREE" "FOUR" "FIVE" "SIX" "SEVEN" "EIGHT" "NINE" "TEN" "JACK" "QUEEN"))
+
+(defun try-joker-stack-pair (top-card top-jval first-c second-c)
+  "Check if FIRST-C plays validly on TOP-CARD and SECOND-C plays validly on FIRST-C.
+Returns (values t first-joker-as second-joker-as) if valid, or NIL."
+  (let ((first-is-joker (string= (card-rank first-c) "JOKER"))
+        (second-is-joker (string= (card-rank second-c) "JOKER")))
+    (when (and (null top-card) (or first-is-joker (string= (card-rank first-c) "ACE")))
+      (return-from try-joker-stack-pair nil))
+    (let ((first-cands (if first-is-joker (valid-joker-rank-names) (list nil)))
+          (second-cands (if second-is-joker (valid-joker-rank-names) (list nil))))
+      (dolist (fj first-cands)
+        (when (can-play-on top-card first-c top-jval fj)
+          (dolist (sj second-cands)
+            (let ((first-eff (if first-is-joker fj (card-rank first-c))))
+              (when (string= "true" (validate-sequence (card-rank first-c) (card-rank second-c) first-eff sj))
+                (return-from try-joker-stack-pair (values t fj sj)))))))
+      nil)))
+
+(defun ordinal-to-rank (ord)
+  (when (and (integerp ord) (>= ord 0) (<= ord 12))
+    (nth ord '("ACE" "TWO" "THREE" "FOUR" "FIVE" "SIX" "SEVEN" "EIGHT" "NINE" "TEN" "JACK" "QUEEN" "KING"))))
+
+(defun get-stack-direction (stack)
+  (let ((non-jokers nil))
+    (loop for c in stack
+          for i from 0
+          for eff-rank = (effective-card-rank c)
+          for ord = (when eff-rank (get-rank-ordinal eff-rank))
+          when ord
+          do (push (cons i ord) non-jokers))
+    (setf non-jokers (nreverse non-jokers))
+    (if (< (length non-jokers) 2)
+        nil
+        (let* ((first-nj (first non-jokers))
+               (second-nj (second non-jokers))
+               (i (car first-nj))
+               (ord1 (cdr first-nj))
+               (j (car second-nj))
+               (ord2 (cdr second-nj))
+               (diff-idx (- j i)))
+          (cond
+            ((= (mod (- ord1 ord2) 13) (mod diff-idx 13)) :up)
+            ((= (mod (- ord1 ord2) 13) (mod (- 0 diff-idx) 13)) :down)
+            (t nil))))))
+
+;;; --- Legal Public-Information Card Counting (L8-L10) ---
+(defun visible-rank-counts (state me)
+  "Returns a 14-element count vector: indices 0..12 for ACE..KING, index 13 for JOKER."
+  (let ((counts (make-array 14 :initial-element 0)))
+    (flet ((count-card (c)
+             (when c
+               (let ((r (card-rank c)))
+                 (if (string= r "JOKER")
+                     (incf (aref counts 13))
+                     (let ((ord (get-rank-ordinal r)))
+                       (when ord (incf (aref counts ord)))))))))
+      (dolist (p (game-players state))
+        (dolist (c (player-stack p)) (count-card c))
+        (dolist (c (player-discard p)) (count-card c)))
+      (count-card (game-indicator-card state))
+      (when me
+        (dolist (c (player-hand me)) (count-card c))))
+    counts))
+
+(defun deck-copies-per-rank (visible-counts)
+  (let ((max-normal 0)
+        (jokers (aref visible-counts 13)))
+    (dotimes (i 13)
+      (when (> (aref visible-counts i) max-normal)
+        (setf max-normal (aref visible-counts i))))
+    (let ((decks (max 1 (ceiling max-normal 4) (ceiling jokers 2))))
+      (values (* 4 decks) (* 2 decks)))))
+
+(defun live-unseen-rank-count (rank state me &optional counts)
+  (let ((vc (or counts (visible-rank-counts state me))))
+    (multiple-value-bind (normal-total joker-total) (deck-copies-per-rank vc)
+      (if (string= rank "JOKER")
+          (max 0 (- joker-total (aref vc 13)))
+          (let ((ord (get-rank-ordinal rank)))
+            (if ord
+                (max 0 (- normal-total (aref vc ord)))
+                0))))))
+
+(defun all-tens-accounted-for-p (state me)
+  (and (> (length (game-deck state)) 0)
+       (<= (live-unseen-rank-count "TEN" state me) 0)))
+
+(defun holds-sole-denial-card-p (card state me leader-opp)
+  (when (and card leader-opp
+             (<= (stack-distance (player-stack leader-opp) (player-joker-val leader-opp)) 4))
+    (let* ((r (card-rank card))
+           (opp-ideal (cpu-ideal-next-ordinal (first (player-stack leader-opp)) (player-joker-val leader-opp)))
+           (need-rank (ordinal-to-rank opp-ideal)))
+      (and need-rank
+           (string= r need-rank)
+           (= (count r (player-hand me) :key #'card-rank :test #'string=) 1)
+           (<= (live-unseen-rank-count r state me) 0)))))
+
+;;; --- Direction, Path & Exact Burst-Chain Helpers ---
+(defun path-ordinals-from (top-ord dir)
+  (when (and (integerp top-ord) (/= top-ord 0))
+    (let ((step (if (eq dir :up) 1 -1))
+          (res nil)
+          (cur top-ord))
+      (loop repeat 13 do
+        (setf cur (mod (+ cur step) 13))
+        (push cur res)
+        (when (= cur 0)
+          (return)))
+      (nreverse res))))
+
+(defun choose-best-direction (hand top-ord &optional state me count-cards-p)
+  (let* ((up-path (path-ordinals-from top-ord :up))
+         (down-path (path-ordinals-from top-ord :down))
+         (steps-up (length up-path))
+         (steps-down (length down-path))
+         (jokers-in-hand (count "JOKER" hand :key #'card-rank :test #'string=))
+         (vc (when (and count-cards-p state (> (length (game-deck state)) 0))
+               (visible-rank-counts state me))))
+    (flet ((eval-path (path)
+             (let ((matched 0)
+                   (jokers-left jokers-in-hand)
+                   (dead-penalty 0)
+                   (live-bonus 0))
+               (dolist (target-ord path)
+                 (let* ((r (ordinal-to-rank target-ord))
+                        (has-real (find r hand :key #'card-rank :test #'string=))
+                        (jokerable (and (>= target-ord 2) (<= target-ord 11))))
+                   (cond
+                     (has-real (incf matched))
+                     ((and jokerable (> jokers-left 0))
+                      (incf matched)
+                      (decf jokers-left))
+                     (vc
+                      (let ((live (live-unseen-rank-count r state me vc)))
+                        (if (and (not jokerable) (<= live 0))
+                            (incf dead-penalty 100)
+                            (incf live-bonus live)))))))
+               (values (- (length path) matched) dead-penalty live-bonus))))
+      (multiple-value-bind (miss-up dead-up live-up) (eval-path up-path)
+        (multiple-value-bind (miss-down dead-down live-down) (eval-path down-path)
+          (cond
+            ((and vc (/= dead-up dead-down))
+             (if (< dead-down dead-up) :down :up))
+            ((< miss-down miss-up) :down)
+            ((< miss-up miss-down) :up)
+            ((< steps-down steps-up) :down)
+            ((< steps-up steps-down) :up)
+            ((and vc (> live-down live-up)) :down)
+            (t :up)))))))
+
+(defun simulate-direction-chain (hand top-ord dir)
+  (let* ((path (path-ordinals-from top-ord dir))
+         (total-steps (length path))
+         (real-counts (make-array 13 :initial-element 0))
+         (first-real-idx (make-array 13 :initial-element nil))
+         (joker-count 0)
+         (first-joker-idx nil)
+         (steps-made 0)
+         (last-ord top-ord)
+         (first-play nil))
+    (loop for c in hand
+          for i from 0 do
+            (if (string= (card-rank c) "JOKER")
+                (progn
+                  (incf joker-count)
+                  (unless first-joker-idx (setf first-joker-idx i)))
+                (let ((ord (get-rank-ordinal (card-rank c))))
+                  (when ord
+                    (incf (aref real-counts ord))
+                    (unless (aref first-real-idx ord)
+                      (setf (aref first-real-idx ord) i))))))
+    (dolist (target-ord path)
+      (cond
+        ((> (aref real-counts target-ord) 0)
+         (decf (aref real-counts target-ord))
+         (when (= steps-made 0)
+           (setf first-play (cons (aref first-real-idx target-ord) nil)))
+         (incf steps-made)
+         (setf last-ord target-ord))
+        ((and (> joker-count 0) (>= target-ord 2) (<= target-ord 11))
+         (decf joker-count)
+         (when (= steps-made 0)
+           (setf first-play (cons first-joker-idx (ordinal-to-rank target-ord))))
+         (incf steps-made)
+         (setf last-ord target-ord))
+        (t (return))))
+    (list :chain-len steps-made
+          :reaches-ace-p (and (> steps-made 0) (= last-ord 0))
+          :remaining-dist (- total-steps steps-made)
+          :first-play first-play
+          :dir dir)))
+
+(defun best-hand-chain-info (hand stack joker-val &key lock-dir state me count-cards-p)
+  (when (null hand)
+    (return-from best-hand-chain-info
+      (list :chain-len 0 :reaches-ace-p nil :remaining-dist 13 :first-play nil :dir :up)))
+  (let ((top (first stack)))
+    (when (null top)
+      (let ((best-idx nil)
+            (best-dist 14))
+        (loop for c in hand
+              for i from 0
+              for r = (card-rank c)
+              unless (member r '("ACE" "JOKER") :test #'string=)
+              do (let ((d (distance-to-ace (get-rank-ordinal r))))
+                   (when (< d best-dist)
+                     (setf best-dist d best-idx i))))
+        (return-from best-hand-chain-info
+          (list :chain-len (if best-idx 1 0)
+                :reaches-ace-p nil
+                :remaining-dist best-dist
+                :first-play (when best-idx (cons best-idx nil))
+                :dir (if (and best-idx (<= (get-rank-ordinal (card-rank (nth best-idx hand))) 6)) :down :up)))))
+    (let* ((eff-top (effective-card-rank top joker-val))
+           (top-ord (when eff-top (get-rank-ordinal eff-top))))
+      (when (or (null top-ord) (= top-ord 0))
+        (return-from best-hand-chain-info
+          (list :chain-len 0 :reaches-ace-p nil :remaining-dist 13 :first-play nil :dir :up)))
+      (let* ((cur-dist (distance-to-ace top-ord))
+             (locked (when (and lock-dir (>= (length stack) 2))
+                       (get-stack-direction stack)))
+             (pref-dir (or locked (choose-best-direction hand top-ord state me count-cards-p)))
+             (alt-dir (if (eq pref-dir :up) :down :up))
+             (pref-info (simulate-direction-chain hand top-ord pref-dir))
+             (alt-info (unless locked (simulate-direction-chain hand top-ord alt-dir))))
+        (cond
+          ((getf pref-info :reaches-ace-p) pref-info)
+          ((and alt-info (getf alt-info :reaches-ace-p)) alt-info)
+          ((> (getf pref-info :chain-len) 0) pref-info)
+          ((and alt-info
+                (> (getf alt-info :chain-len) 0)
+                (< (getf alt-info :remaining-dist) cur-dist))
+           alt-info)
+          (t pref-info))))))
+
+(defun can-burst-win-p (p &key lock-dir)
+  (getf (best-hand-chain-info (player-hand p) (player-stack p) (player-joker-val p) :lock-dir lock-dir)
+        :reaches-ace-p))
+
+(defun find-valid-play (hand stack joker-val &optional lock-stack-dir (lvl 1) state me)
+  "Returns (index . proposed-joker-val) of the recommended legal stack play, or NIL."
+  (when (null hand)
+    (return-from find-valid-play nil))
+  (let* ((top (first stack))
+         (eff-top (when top (effective-card-rank top joker-val)))
+         (top-ord (when eff-top (get-rank-ordinal eff-top)))
+         (cur-dist (if top-ord (distance-to-ace top-ord) 13))
+         (info (best-hand-chain-info hand stack joker-val
+                                     :lock-dir lock-stack-dir
+                                     :state state
+                                     :me me
+                                     :count-cards-p (>= lvl 8)))
+         (play (getf info :first-play)))
+    (when (null play)
+      (return-from find-valid-play nil))
+    ;; L0: preserve naive play without Joker conservation, but still avoid stepping away from Ace
+    (when (= lvl 0)
+      (when (and top-ord (null (cdr play)))
+        (let* ((c-ord (get-rank-ordinal (card-rank (nth (car play) hand))))
+               (new-dist (distance-to-ace c-ord)))
+          (when (> new-dist cur-dist)
+            (return-from find-valid-play nil))))
+      (return-from find-valid-play play))
+    ;; Joker conservation rule (L2+): don't strand a lone Joker on stack without a follow-up bridge
+    (when (and (>= lvl 2)
+               (cdr play)
+               (not (getf info :reaches-ace-p)))
+      (let ((joker-count (count "JOKER" hand :key #'card-rank :test #'string=))
+            (chain-len (getf info :chain-len)))
+        (unless (or (>= chain-len 2)
+                    (>= joker-count 2)
+                    (and (= lvl 8) (>= (length hand) 6)))
+          (return-from find-valid-play nil))))
+    play))
+
+(defun would-expose-to-ten-p (state p play &key count-cards-p)
+  (when (null play)
+    (return-from would-expose-to-ten-p nil))
+  (when (can-burst-win-p p :lock-dir (player-has-played-to-stack p))
+    (return-from would-expose-to-ten-p nil))
+  (when (and count-cards-p state (all-tens-accounted-for-p state p))
+    (return-from would-expose-to-ten-p nil))
+  (let* ((orig (nth (car play) (player-hand p)))
+         (cand (clone-card orig)))
+    (when (and cand (cdr play))
+      (setf (card-joker-as cand) (cdr play)))
+    (and cand (top-four-in-order-p (cons cand (player-stack p))))))
+
+(defun should-stop-at-3-p (p &optional state play count-cards-p)
+  (if (and state play)
+      (would-expose-to-ten-p state p play :count-cards-p count-cards-p)
+      (and (>= (length (player-stack p)) 3)
+           (not (can-burst-win-p p :lock-dir (player-has-played-to-stack p))))))
+
+;;; --- Seat Geometry & Turn-Order Helpers (aces-2027) ---
+(defun player-seat-index (state p)
+  (when (and state p)
+    (position (player-id p) (game-players state) :key #'player-id :test #'string=)))
+
+(defun player-at-turn-offset (state me offset)
+  (let* ((players (game-players state))
+         (num (length players))
+         (idx (player-seat-index state me)))
+    (when (and idx (> num 0))
+      (nth (mod (+ idx (* (game-turn-dir state) offset)) num) players))))
+
+(defun forward-turn-distance (state me target)
+  (let* ((players (game-players state))
+         (num (length players))
+         (my-idx (player-seat-index state me))
+         (t-idx (player-seat-index state target))
+         (dir (game-turn-dir state)))
+    (if (and my-idx t-idx (> num 0))
+        (mod (* (- t-idx my-idx) dir) num)
+        num)))
+
+(defun get-next-player (state me)
+  (player-at-turn-offset state me 1))
+
+(defun six-nine-skips-opp-p (state me opp)
+  (let ((fwd (forward-turn-distance state me opp))
+        (skips (six-nine-skip-count (length (game-players state)))))
+    (and (>= fwd 1) (<= fwd skips))))
+
+(defun six-nine-lands-on-opp-p (state me opp)
+  (let ((fwd (forward-turn-distance state me opp))
+        (skips (six-nine-skip-count (length (game-players state)))))
+    (= fwd (1+ skips))))
+
+(defun any-imminent-winner-at-offset-p (state me offset &optional (max-dist 2))
+  (let ((p (player-at-turn-offset state me offset)))
+    (and p
+         (not (string= (player-id p) (player-id me)))
+         (<= (stack-distance (player-stack p) (player-joker-val p)) max-dist))))
+
+(defun jack-good-against-opp-p (state me opp)
+  (let ((num (length (game-players state))))
+    (cond
+      ((<= num 2) t)
+      ((any-imminent-winner-at-offset-p state me -1 2) nil)
+      (t
+       (let* ((fwd (forward-turn-distance state me opp))
+              (rev (- num fwd)))
+         (> rev fwd))))))
+
+;;; --- Opponent Threat, Stall Detection & Alliance Profiling ---
 (defun opp-threat (opp joker-val)
-  ;; Calculate an opponent's threat level based on their stack and hand size.
-  ;; Stack distance: smaller is more dangerous. Dist 13 is max, 1 is min.
-  ;; So progress = (14 - dist). Hand size is also dangerous.
   (let* ((dist (stack-distance (player-stack opp) joker-val))
          (stack-prog (if (= dist 0) 14 (- 14 dist)))
          (hand-size (length (player-hand opp))))
-    ;; Threat = Stack Progress + (Hand Size * 0.5)
     (+ stack-prog (* 0.5 hand-size))))
 
 (defun get-highest-threat-opp (state me)
@@ -1151,13 +1496,10 @@
             (setf best-opp p)))))
     best-opp))
 
-
 (defun opp-hoard-threat (opp joker-val)
-  ;; L5 targets hoarders. Hand size is extremely dangerous.
   (let* ((dist (stack-distance (player-stack opp) joker-val))
          (stack-prog (if (= dist 0) 14 (- 14 dist)))
          (hand-size (length (player-hand opp))))
-    ;; Threat = Stack Progress + (Hand Size * 2.0) ; heavy weight on hand size
     (+ stack-prog (* 2.0 hand-size))))
 
 (defun get-highest-hoarder-opp (state me)
@@ -1171,39 +1513,209 @@
             (setf best-opp p)))))
     best-opp))
 
-(defun get-best-ten-target-opp (state me lvl)
-  (let ((highest-threat -1)
-        (best-opp nil)
-        (my-ideal (cpu-ideal-next-ordinal (first (player-stack me)) (player-joker-val me))))
+(defun opp-stalled-p (state me opp)
+  (when (<= (length (game-deck state)) 2)
+    (return-from opp-stalled-p nil))
+  (let* ((opp-ideal (cpu-ideal-next-ordinal (first (player-stack opp)) (player-joker-val opp)))
+         (need-rank (ordinal-to-rank opp-ideal))
+         (jokerable (and need-rank (not (member need-rank '("ACE" "TWO" "KING") :test #'string=)))))
+    (when need-rank
+      (let ((vc (visible-rank-counts state me)))
+        (and (<= (live-unseen-rank-count need-rank state me vc) 0)
+             (or (not jokerable)
+                 (<= (live-unseen-rank-count "JOKER" state me vc) 0)))))))
+
+(defun effective-opp-threat (state me opp lvl)
+  (when (null opp)
+    (return-from effective-opp-threat 0))
+  (let* ((dist (stack-distance (player-stack opp) (player-joker-val opp)))
+         (stack-prog (if (= dist 0) 14 (- 14 dist)))
+         (hand-size (length (player-hand opp)))
+         (base (cond
+                 ((= lvl 5) (opp-hoard-threat opp (player-joker-val opp)))
+                 ((>= lvl 7)
+                  (max (+ stack-prog (* 1.35 hand-size))
+                       (opp-threat opp (player-joker-val opp))))
+                 (t (opp-threat opp (player-joker-val opp))))))
+    (when (and (>= lvl 7) (<= dist 3))
+      (incf base (/ 3.0 (max 1 (forward-turn-distance state me opp)))))
+    (when (and (>= lvl 8) (opp-stalled-p state me opp))
+      (decf base 6.0))
+    base))
+
+(defun get-most-urgent-threat-opp (state me &optional (max-dist 2) (lvl 3))
+  (let ((best-opp nil)
+        (best-fwd 999)
+        (best-threat -999)
+        (vc (when (>= lvl 8) (visible-rank-counts state me))))
     (dolist (p (game-players state))
-      (when (and (not (string= (player-id p) (player-id me)))
-                 (>= (length (player-stack p)) 4)
-                 (top-four-in-order-p (player-stack p)))
-        (let ((threat (opp-threat p (player-joker-val p)))
-              (has-wanted nil))
-          ;; L7: 10 strategy - check if they have cards we want
-          (when (>= lvl 7)
-            (let* ((stack (player-stack p))
-                   (top3 (subseq stack 0 (min 3 (length stack)))))
-              (dolist (c top3)
-                (when (and my-ideal (eql (get-rank-ordinal (card-rank c)) my-ideal))
-                  (setf has-wanted t)))))
-          
-          (when has-wanted (setf threat (+ threat 1000))) ; prioritize heavily
-          
-          (when (> threat highest-threat)
-            (setf highest-threat threat)
-            (setf best-opp p)))))
+      (unless (string= (player-id p) (player-id me))
+        (let ((dist (stack-distance (player-stack p) (player-joker-val p)))
+              (hsize (length (player-hand p))))
+          (when (<= dist max-dist)
+            (let ((ignore-stalled
+                    (and (>= lvl 8)
+                         (opp-stalled-p state me p)
+                         (or (= hsize 0)
+                             (and (= dist 1)
+                                  (<= (live-unseen-rank-count "ACE" state me vc) 0))))))
+              (unless ignore-stalled
+                (let ((fwd (forward-turn-distance state me p))
+                      (threat (effective-opp-threat state me p lvl)))
+                  (when (or (< fwd best-fwd)
+                            (and (= fwd best-fwd) (> threat best-threat)))
+                    (setf best-fwd fwd
+                          best-threat threat
+                          best-opp p)))))))))
     best-opp))
 
-(defun get-next-player (state me)
-  (let* ((players (game-players state))
-         (num (length players))
-         (dir (game-turn-dir state))
-         (idx (position me players :test #'equalp)))
-    (nth (mod (+ idx dir) num) players)))
+(defun l10-allied-second-place-p (state me cand-opp)
+  (when (and cand-opp (>= (length (game-players state)) 3))
+    (let ((ranked (sort (loop for p in (game-players state)
+                              unless (string= (player-id p) (player-id me))
+                              collect (cons p (effective-opp-threat state me p 10)))
+                        #'> :key #'cdr)))
+      (when (>= (length ranked) 2)
+        (let ((leader (car (first ranked)))
+              (leader-threat (cdr (first ranked)))
+              (second-opp (car (second ranked))))
+          (and (eq cand-opp second-opp)
+               (> leader-threat (+ (opp-threat me (player-joker-val me)) 1.5))
+               (> (stack-distance (player-stack second-opp) (player-joker-val second-opp)) 1)
+               (< (forward-turn-distance state me second-opp)
+                  (forward-turn-distance state me leader))))))))
 
-;; --- Discard Target Helpers ---
+(defun profile-table-archetypes (state me)
+  (let ((hoarders 0)
+        (rushers 0)
+        (passives 0))
+    (dolist (p (game-players state))
+      (unless (string= (player-id p) (player-id me))
+        (let ((hsize (length (player-hand p)))
+              (ssize (length (player-stack p)))
+              (dist (stack-distance (player-stack p) (player-joker-val p))))
+          (cond
+            ((and (>= hsize 5) (<= ssize 2)) (incf hoarders))
+            ((or (>= ssize 3) (<= dist 4)) (incf rushers))
+            (t (incf passives))))))
+    (values hoarders rushers passives)))
+
+;;; --- Hand Path Helper (shared by 7, 8, 10, Q, Joker) ---
+(defun hand-missing-path-ordinals (state me &key count-cards-p)
+  (let* ((stack (player-stack me))
+         (top (first stack))
+         (eff-top (when top (effective-card-rank top (player-joker-val me))))
+         (top-ord (when eff-top (get-rank-ordinal eff-top))))
+    (when (and top-ord (/= top-ord 0))
+      (let* ((dir (choose-best-direction (player-hand me) top-ord state me count-cards-p))
+             (path (path-ordinals-from top-ord dir))
+             (real-counts (make-array 13 :initial-element 0))
+             (missing nil))
+        (dolist (c (player-hand me))
+          (let ((ord (get-rank-ordinal (card-rank c))))
+            (when ord (incf (aref real-counts ord)))))
+        (dolist (target-ord path)
+          (if (> (aref real-counts target-ord) 0)
+              (decf (aref real-counts target-ord))
+              (push target-ord missing)))
+        (values (nreverse missing) dir)))))
+
+;;; --- SEVEN Sabotage Helpers ---
+(defun evaluate-seven-giveaway-card (c opp)
+  (if (or (string= (card-rank c) "JOKER") (string= (card-rank c) "ACE"))
+      -1000
+      (let* ((ord (get-rank-ordinal (card-rank c)))
+             (base-dist (distance-to-ace ord))
+             (score (* base-dist 10))
+             (stack (player-stack opp))
+             (top (first stack)))
+        (when top
+          (let* ((eff-top (effective-card-rank top (player-joker-val opp)))
+                 (top-ord (when eff-top (get-rank-ordinal eff-top)))
+                 (dir (get-stack-direction stack)))
+            (when top-ord
+              (let ((going-up (if (not (null dir))
+                                  (eq dir :up)
+                                  (> top-ord 6))))
+                ;; Hard rule: Never give a card that acts as a valid step towards the Ace in their current direction!
+                (when (and going-up (> ord top-ord))
+                  (return-from evaluate-seven-giveaway-card -500))
+                (when (and (not going-up) (< ord top-ord))
+                  (return-from evaluate-seven-giveaway-card -500))
+                ;; Hard rule: Never give a card that puts them closer or equal to the Ace in absolute terms!
+                (when (<= (distance-to-ace ord) (distance-to-ace top-ord))
+                  (return-from evaluate-seven-giveaway-card -500))
+                (let* ((steps-if-up (- 13 ord))
+                       (steps-if-down ord)
+                       (dir-multiplier (* 0.5 base-dist)))
+                  (if going-up
+                      (incf score (* steps-if-up dir-multiplier))
+                      (incf score (* steps-if-down dir-multiplier))))))))
+        score)))
+
+(defun find-best-seven-choice (state me lvl &optional excluded-card)
+  "Returns (values best-total best-target best-idx best-raw)."
+  (let ((hand (player-hand me))
+        (best-total -10000)
+        (best-target nil)
+        (best-idx nil)
+        (best-raw -1000)
+        (my-missing (when (>= lvl 2) (hand-missing-path-ordinals state me :count-cards-p (>= lvl 8)))))
+    (dolist (target-p (game-players state))
+      (unless (string= (player-id target-p) (player-id me))
+        (let* ((target-dist (stack-distance (player-stack target-p) (player-joker-val target-p)))
+               (target-threat (effective-opp-threat state me target-p lvl))
+               (allied (and (= lvl 10) (l10-allied-second-place-p state me target-p))))
+          (loop for i from 0 below (length hand) do
+            (let* ((c (nth i hand))
+                   (r (card-rank c)))
+              (unless (or (eq c excluded-card)
+                          (member r '("ACE" "JOKER") :test #'string=))
+                (let ((raw (evaluate-seven-giveaway-card c target-p)))
+                  (when (> raw 0)
+                    (let* ((c-ord (get-rank-ordinal r))
+                           (setback (- (distance-to-ace c-ord) target-dist))
+                           (target-bonus
+                             (cond
+                               ((= lvl 0) (random 15))
+                               ((= lvl 1) (* (- 14 target-dist) 6))
+                               (t
+                                (+ (* setback 12)
+                                   (* target-threat 5)
+                                   (if (<= target-dist 2) 80 0)
+                                   (if (= target-dist 1) 60 0)))))
+                           (self-cost 0))
+                      (when (and (= lvl 5)
+                                 (>= (length (player-hand target-p)) 6)
+                                 (> target-dist 5))
+                        (decf target-bonus 40))
+                      (when allied
+                        (decf target-bonus 120))
+                      (when (>= lvl 2)
+                        (let ((copy-count (count r hand :key #'card-rank :test #'string=)))
+                          (when (and (member c-ord my-missing) (<= copy-count 1))
+                            (incf self-cost 90))
+                          (when (string= r "FOUR")
+                            (incf self-cost 35))
+                          (when (and (>= lvl 8) (holds-sole-denial-card-p c state me target-p))
+                            (incf self-cost 50))))
+                      (let ((total (+ raw target-bonus (- self-cost))))
+                        (when (> total best-total)
+                          (setf best-total total
+                                best-target target-p
+                                best-idx i
+                                best-raw raw))))))))))))
+    (values best-total best-target best-idx best-raw)))
+
+(defun best-seven-giveaway-score (hand opp &optional excluded-card)
+  (let ((best -1000))
+    (dolist (c hand)
+      (unless (or (eq c excluded-card)
+                  (and (null excluded-card) (string= (card-rank c) "SEVEN")))
+        (setf best (max best (evaluate-seven-giveaway-card c opp)))))
+    best))
+
+;;; --- EIGHT Steal Helpers ---
 (defun resolve-eight-zone (opp preferred)
   (let ((order (cond
                  ((string= preferred "STACK") '("STACK" "HAND" "DISCARD"))
@@ -1232,24 +1744,137 @@
                 (setf best-opp p)))))
         best-opp)))
 
+(defun select-best-eight-choice (state me lvl)
+  "Returns (values best-opp best-zone best-score)."
+  (let ((opps (loop for p in (game-players state)
+                    when (and (not (string= (player-id p) (player-id me)))
+                              (opponent-has-eight-option-p p))
+                    collect p)))
+    (when (null opps)
+      (return-from select-best-eight-choice (values nil nil -1000)))
+    (when (= lvl 0)
+      (let* ((opp (nth (random (length opps)) opps))
+             (zones (loop for z in '("HAND" "STACK" "DISCARD")
+                          when (cond
+                                 ((string= z "HAND") (> (length (player-hand opp)) 0))
+                                 ((string= z "STACK") (> (length (player-stack opp)) 1))
+                                 ((string= z "DISCARD") (> (length (player-discard opp)) 0)))
+                          collect z)))
+        (return-from select-best-eight-choice
+          (values opp (nth (random (length zones)) zones) 10))))
+    (when (= lvl 1)
+      (let ((opp (get-best-eight-target-opp state me (get-highest-stack-opp state me))))
+        (return-from select-best-eight-choice
+          (values opp (resolve-eight-zone opp "DISCARD") 20))))
+    (when (= lvl 2)
+      (let ((opp (get-best-eight-target-opp state me (get-highest-stack-opp state me))))
+        (return-from select-best-eight-choice
+          (values opp (resolve-eight-zone opp "STACK") 25))))
+    (let* ((my-missing (hand-missing-path-ordinals state me :count-cards-p (>= lvl 8)))
+           (my-ideal (first my-missing))
+           (my-has-play (find-valid-play (player-hand me) (player-stack me) (player-joker-val me)
+                                         (player-has-played-to-stack me) lvl state me))
+           (best-opp nil)
+           (best-zone nil)
+           (best-score -10000))
+      (dolist (opp opps)
+        (let* ((opp-threat-val (effective-opp-threat state me opp lvl))
+               (opp-dist (stack-distance (player-stack opp) (player-joker-val opp)))
+               (opp-hsize (length (player-hand opp)))
+               (opp-ssize (length (player-stack opp)))
+               (opp-ideal (cpu-ideal-next-ordinal (first (player-stack opp)) (player-joker-val opp)))
+               (allied (and (= lvl 10) (l10-allied-second-place-p state me opp))))
+          ;; HAND
+          (when (> opp-hsize 0)
+            (let ((score (+ opp-threat-val
+                            (cond
+                              ((= lvl 5) (+ 50 (* 6 opp-hsize)))
+                              ((member lvl '(3 4)) 30)
+                              (t 35))
+                            (if (<= opp-dist 2) 90 0)
+                            (if (and (>= lvl 7) (not my-has-play) (eql my-ideal opp-ideal)) 75 0)
+                            (if allied -100 0))))
+              (when (> score best-score)
+                (setf best-score score best-opp opp best-zone "HAND"))))
+          ;; STACK
+          (when (> opp-ssize 1)
+            (let* ((top-c (first (player-stack opp)))
+                   (top-r (card-rank top-c))
+                   (top-ord (get-rank-ordinal top-r))
+                   (snipe-bonus 0))
+              (when (>= lvl 6)
+                (cond
+                  ((string= top-r "JOKER") (setf snipe-bonus 130))
+                  ((and my-ideal top-ord (= top-ord my-ideal)) (setf snipe-bonus 140))
+                  ((and top-ord (member top-ord my-missing)) (setf snipe-bonus 85))))
+              (let ((score (+ opp-threat-val
+                              12
+                              (if (and (<= opp-dist 2) (= opp-hsize 0)) 35 0)
+                              snipe-bonus
+                              (if (and allied (< snipe-bonus 100)) -100 0))))
+                (when (> score best-score)
+                  (setf best-score score best-opp opp best-zone "STACK")))))
+          ;; DISCARD
+          (when (> (length (player-discard opp)) 0)
+            (let* ((dc (first (player-discard opp)))
+                   (dr (card-rank dc))
+                   (d-ord (get-rank-ordinal dr))
+                   (score -25))
+              (when (>= lvl 6)
+                (cond
+                  ((string= dr "JOKER") (setf score 95))
+                  ((and my-ideal d-ord (= d-ord my-ideal)) (setf score 80))
+                  ((string= dr "FOUR") (setf score 55))
+                  ((string= dr "QUEEN") (setf score 45))
+                  ((string= dr "THREE") (setf score 40))))
+              (when (> score best-score)
+                (setf best-score score best-opp opp best-zone "DISCARD"))))))
+      (values best-opp best-zone best-score))))
+
 (defun get-discard-choice-8 (state me opp lvl)
-  (declare (ignore state))
-  (let ((preferred
-          (cond
-            ((= lvl 1) "DISCARD")
-            ((= lvl 2)
-             (if (> (length (player-stack opp)) 1) "STACK" "HAND"))
-            ((>= lvl 7)
-             ;; 8 hand strategy: if need card is likely to be in hand steal to get it
-             (let* ((my-play (find-valid-play (player-hand me) (player-stack me) (player-joker-val me)))
-                    (opp-ideal (cpu-ideal-next-ordinal (first (player-stack opp)) (player-joker-val opp)))
-                    (my-ideal (cpu-ideal-next-ordinal (first (player-stack me)) (player-joker-val me))))
-               (if (and (not my-play)
-                        (or (eql my-ideal opp-ideal) (> (length (player-hand opp)) 3)))
-                   "HAND"
-                   (if (> (length (player-stack opp)) 1) "STACK" "HAND"))))
-            (t "HAND"))))
-    (or (resolve-eight-zone opp preferred) "HAND")))
+  (multiple-value-bind (best-opp best-zone) (select-best-eight-choice state me lvl)
+    (cond
+      ((and best-opp (eq best-opp opp) best-zone) best-zone)
+      ((and opp (opponent-has-eight-option-p opp))
+       (or (resolve-eight-zone opp (cond ((= lvl 1) "DISCARD") ((= lvl 2) "STACK") (t "HAND")))
+           "HAND"))
+      (t (or best-zone "HAND")))))
+
+;;; --- TEN Raid Helpers ---
+(defun get-best-ten-target-opp (state me lvl)
+  (let* ((highest-score -10000)
+         (best-opp nil)
+         (my-missing (hand-missing-path-ordinals state me :count-cards-p (>= lvl 8)))
+         (my-ideal (first my-missing)))
+    (dolist (p (game-players state))
+      (when (and (not (string= (player-id p) (player-id me)))
+                 (top-four-in-order-p (player-stack p)))
+        (let* ((opp-dist (stack-distance (player-stack p) (player-joker-val p)))
+               (score (+ (effective-opp-threat state me p lvl)
+                         (if (<= opp-dist 3) 80 0)))
+               (has-top-snipe nil)
+               (has-path-snipe nil))
+          (when (>= lvl 4)
+            (let* ((stack (player-stack p))
+                   (top3 (subseq stack 0 (min 3 (length stack)))))
+              (dolist (c top3)
+                (let* ((r (card-rank c))
+                       (ord (get-rank-ordinal r)))
+                  (when (or (string= r "JOKER")
+                            (and my-ideal ord (= ord my-ideal)))
+                    (setf has-top-snipe t))
+                  (when (and (>= lvl 6)
+                             (or (and ord (member ord my-missing))
+                                 (string= r "FOUR")))
+                    (setf has-path-snipe t))))))
+          (when has-top-snipe (incf score 1200))
+          (when (and (not has-top-snipe) has-path-snipe) (incf score 500))
+          (when (and (= lvl 10) (l10-allied-second-place-p state me p))
+            (decf score 150))
+          (when (> score highest-score)
+            (setf highest-score score
+                  best-opp p)))))
+    (values best-opp highest-score)))
 
 (defun get-discard-choice-10 (state me opp lvl)
   (declare (ignore state me lvl))
@@ -1257,312 +1882,467 @@
       "STACK"
       "DISCARD"))
 
-(defun evaluate-seven-giveaway-card (c opp)
-  (if (or (string= (card-rank c) "JOKER") (string= (card-rank c) "ACE"))
-      -1000
-      (let* ((ord (get-rank-ordinal (card-rank c)))
-             (base-dist (distance-to-ace ord))
-             (score (* base-dist 10))
-             (stack (player-stack opp))
-             (top (first stack)))
-        (when top
-          (let* ((eff-top (effective-card-rank top (player-joker-val opp)))
-                 (top-ord (when eff-top (get-rank-ordinal eff-top)))
-                 (dir (get-stack-direction stack)))
-            (when top-ord
-              (let ((going-up (if (not (null dir)) 
-                                  (eq dir :up)
-                                  (> top-ord 6))))
-                ;; Hard rule: Never give a card that acts as a valid step towards the Ace in their current direction!
-                (when (and going-up (> ord top-ord))
-                  (return-from evaluate-seven-giveaway-card -500))
-                (when (and (not going-up) (< ord top-ord))
-                  (return-from evaluate-seven-giveaway-card -500))
-                  
-                ;; Hard rule: Never give a card that puts them closer or equal to the Ace in absolute terms!
-                (when (<= (distance-to-ace ord) (distance-to-ace top-ord))
-                  (return-from evaluate-seven-giveaway-card -500))
-                  
-                (let* ((steps-if-up (- 13 ord))
-                       (steps-if-down ord)
-                       (dir-multiplier (* 0.5 base-dist)))
-                  (if going-up
-                      (incf score (* steps-if-up dir-multiplier))
-                      (incf score (* steps-if-down dir-multiplier))))))))
-        score)))
+;;; --- QUEEN Fortune Seer Helpers (Scaled 2P-6P) ---
+(defun score-queen-keep-card (c state me lvl missing-ords)
+  (let* ((r (card-rank c))
+         (c-ord (get-rank-ordinal r))
+         (num-players (length (game-players state)))
+         (pos (when c-ord (position c-ord missing-ords))))
+    (cond
+      ((string= r "ACE")
+       (if (member 0 missing-ords)
+           (+ 130 (max 0 (* (- 6 (length missing-ords)) 15)))
+           80))
+      ((string= r "JOKER") 95)
+      ((eql pos 0) 115)
+      ((eql pos 1) 90)
+      ((and pos (>= pos 2)) 72)
+      ((string= r "FOUR")
+       (cond ((>= lvl 6) 78)
+             ((member lvl '(3 4 5)) 68)
+             (t 45)))
+      ((string= r "EIGHT")
+       (cond ((= lvl 5) 105)
+             ((and (>= lvl 7) (null (player-hand me))) 95)
+             ((= lvl 4) 65)
+             (t 42)))
+      ((string= r "SEVEN")
+       (if (valid-seven-p state c)
+           (cond ((= lvl 3) 75)
+                 ((= lvl 4) 20)
+                 (t 48))
+           8))
+      ((string= r "TEN")
+       (if (any-valid-ten-target-p state me)
+           (cond ((member lvl '(4 6 7 10)) 82)
+                 (t 60))
+           25))
+      ((string= r "THREE")
+       (cond ((member lvl '(2 4 9)) 70)
+             (t 48)))
+      ((string= r "QUEEN") 55)
+      ((string= r "FIVE")
+       (cond ((member lvl '(4 9)) 48)
+             (t 32)))
+      ((member r '("SIX" "NINE") :test #'string=)
+       (+ 28 (* 10 (six-nine-skip-count num-players))))
+      ((string= r "JACK")
+       (if (= num-players 2)
+           55
+           (if (= lvl 3) 45 25)))
+      (t 18))))
 
-(defun best-seven-giveaway-score (hand opp)
-  (let ((best -1000))
-    (loop for c in hand
-          unless (string= (card-rank c) "SEVEN")
-          do (setf best (max best (evaluate-seven-giveaway-card c opp))))
-    best))
+(defun queen-card-danger-for-seat (c seat-offset state me final-hand-size lvl)
+  (let ((recip (player-at-turn-offset state me seat-offset)))
+    (when (or (null recip) (string= (player-id recip) (player-id me)))
+      (return-from queen-card-danger-for-seat 0.0d0))
+    (let* ((r (card-rank c))
+           (c-ord (get-rank-ordinal r))
+           (r-dist (stack-distance (player-stack recip) (player-joker-val recip)))
+           (r-ideal (cpu-ideal-next-ordinal (first (player-stack recip)) (player-joker-val recip)))
+           (my-dist (stack-distance (player-stack me) (player-joker-val me)))
+           (danger 0.0d0))
+      (when (and (string= r "ACE") (<= r-dist 3))
+        (incf danger (+ 140.0d0 (* (- 4 r-dist) 30.0d0))))
+      (when (and r-ideal c-ord (= c-ord r-ideal))
+        (incf danger (+ 100.0d0 (if (<= r-dist 3) 50.0d0 0.0d0))))
+      (when (string= r "JOKER")
+        (incf danger 95.0d0))
+      (when (string= r "FOUR")
+        (incf danger 75.0d0))
+      (when (and (string= r "EIGHT") (<= final-hand-size 2))
+        (incf danger (+ 65.0d0 (* (- 3 final-hand-size) 25.0d0))))
+      (when (and (string= r "TEN")
+                 (>= (length (player-stack me)) 3)
+                 (top-four-in-order-p (player-stack me)))
+        (incf danger 90.0d0))
+      (when (and (string= r "SEVEN")
+                 (valid-seven-p state c)
+                 (<= my-dist 4))
+        (incf danger 55.0d0))
+      (let ((mult (cond
+                    ((<= r-dist 2) 1.5d0)
+                    ((>= (effective-opp-threat state me recip lvl) 14) 1.2d0)
+                    (t 0.85d0))))
+        (setf danger (* danger mult)))
+      ;; Kingmaker / Alliance feeding (L6, L7, L10 in 3P+)
+      (when (and (member lvl '(6 7 10))
+                 (>= (length (game-players state)) 3)
+                 (>= r-dist 5)
+                 (< (opp-threat recip (player-joker-val recip)) 12))
+        (let ((leader (get-highest-threat-opp state me)))
+          (when (and leader
+                     (not (string= (player-id leader) (player-id recip)))
+                     (<= (stack-distance (player-stack leader) (player-joker-val leader)) 2))
+            (when (and (string= r "TEN")
+                       (top-four-in-order-p (player-stack leader))
+                       (not (top-four-in-order-p (player-stack me))))
+              (decf danger 65.0d0))
+            (when (and (string= r "SEVEN")
+                       (valid-seven-p state c)
+                       (> my-dist 4))
+              (decf danger 40.0d0)))))
+      danger)))
+
+(defun generate-combinations (lst k)
+  (cond
+    ((= k 0) (list nil))
+    ((null lst) nil)
+    (t (append (mapcar (lambda (sub) (cons (car lst) sub))
+                       (generate-combinations (cdr lst) (1- k)))
+               (generate-combinations (cdr lst) k)))))
+
+(defun generate-permutations (lst)
+  (if (null lst)
+      (list nil)
+      (loop for item in lst
+            append (mapcar (lambda (p) (cons item p))
+                           (generate-permutations (remove item lst :count 1 :test #'eql))))))
+
+(defun choose-queen-resolution (state me lvl cards keep-count)
+  "Returns (values keep-indices put-back-indices)."
+  (let* ((num-cards (length cards))
+         (actual-keep (min keep-count num-cards))
+         (all-idxs (loop for i from 0 below num-cards collect i)))
+    (when (= num-cards 0)
+      (return-from choose-queen-resolution (values nil nil)))
+    (when (= lvl 0)
+      (let* ((shuffled (alexandria:shuffle (copy-list all-idxs)))
+             (keep (subseq shuffled 0 actual-keep))
+             (back (loop for i from 0 below num-cards unless (member i keep) collect i)))
+        (return-from choose-queen-resolution (values keep back))))
+    (let* ((missing-ords (hand-missing-path-ordinals state me :count-cards-p (>= lvl 8)))
+           (final-hand-size (+ (length (player-hand me)) actual-keep))
+           (scores (coerce (loop for c in cards
+                                 collect (score-queen-keep-card c state me lvl missing-ords))
+                           'vector)))
+      (when (<= lvl 5)
+        (let* ((ranked (sort (loop for i from 0 below num-cards collect (cons i (aref scores i)))
+                             #'> :key #'cdr))
+               (keep (mapcar #'car (subseq ranked 0 actual-keep)))
+               (back (loop for i from 0 below num-cards unless (member i keep) collect i)))
+          (cond
+            ((= lvl 2)
+             (setf back (sort back #'< :key (lambda (i) (aref scores i)))))
+            ((member lvl '(3 5))
+             (setf back (sort back #'<
+                              :key (lambda (i)
+                                     (queen-card-danger-for-seat (nth i cards) 1 state me final-hand-size lvl))))))
+          (return-from choose-queen-resolution (values keep back))))
+      ;; L6-L10: joint optimization over keep-subsets and multi-seat put-back permutations
+      (let ((deny-weight (cond ((= lvl 6) 0.85d0)
+                               ((= lvl 10) 0.90d0)
+                               (t 0.75d0)))
+            (best-util -1.0d9)
+            (best-keep nil)
+            (best-back nil))
+        (dolist (keep (generate-combinations all-idxs actual-keep))
+          (let ((keep-util 0.0d0)
+                (kept-ranks nil)
+                (kept-positions nil))
+            (dolist (idx keep)
+              (let* ((c (nth idx cards))
+                     (r (card-rank c))
+                     (ord (get-rank-ordinal r))
+                     (pos (when ord (position ord missing-ords))))
+                (incf keep-util (aref scores idx))
+                (when (and pos (not (member pos kept-positions)))
+                  (push pos kept-positions))
+                (if (member r kept-ranks :test #'string=)
+                    (decf keep-util 40.0d0)
+                    (push r kept-ranks))))
+            ;; Adjacent chain-synergy bonus for multi-card keeps
+            (let ((sorted-pos (sort kept-positions #'<)))
+              (loop for (p1 p2) on sorted-pos while p2 do
+                (when (= p2 (1+ p1))
+                  (incf keep-util 45.0d0))))
+            (let* ((remaining (loop for i from 0 below num-cards
+                                    unless (member i keep) collect i))
+                   (best-perm remaining)
+                   (min-danger 1.0d9))
+              (if (<= (length remaining) 1)
+                  (setf min-danger
+                        (if remaining
+                            (queen-card-danger-for-seat (nth (first remaining) cards) 1 state me final-hand-size lvl)
+                            0.0d0))
+                  (dolist (perm (generate-permutations remaining))
+                    (let ((pd 0.0d0)
+                          (weight 1.0d0))
+                      (loop for idx in perm
+                            for m from 1 do
+                              (incf pd (* weight (queen-card-danger-for-seat (nth idx cards) m state me final-hand-size lvl)))
+                              (setf weight (* weight 0.65d0)))
+                      (when (< pd min-danger)
+                        (setf min-danger pd
+                              best-perm perm)))))
+              (let ((total-util (- keep-util (* deny-weight min-danger))))
+                (when (> total-util best-util)
+                  (setf best-util total-util
+                        best-keep keep
+                        best-back best-perm))))))
+        (values best-keep best-back)))))
+
+;;; --- JOKER Discard Recursion Helper ---
+(defun find-best-joker-recovery (state me lvl &key (discard-start-idx 0))
+  "Evaluates 2-card STACK recovery vs 1-card HAND pull from prior discards.
+Returns plist (:choice :idx1 :idx2 :score :wins-p) or NIL."
+  (let* ((d (player-discard me))
+         (len (length d))
+         (start (max 0 discard-start-idx)))
+    (when (>= start len)
+      (return-from find-best-joker-recovery nil))
+    (let* ((top (first (player-stack me)))
+           (top-jval (player-joker-val me))
+           (cur-dist (stack-distance (player-stack me) top-jval))
+           (missing-ords (hand-missing-path-ordinals state me :count-cards-p (>= lvl 8)))
+           (best nil))
+      ;; 1) Evaluate 2-card STACK pairs (idx1 played first, idx2 played second)
+      (when (<= (+ start 2) len)
+        (loop for i1 from start below len do
+          (loop for i2 from start below len unless (= i1 i2) do
+            (let ((c1 (nth i1 d))
+                  (c2 (nth i2 d)))
+              (multiple-value-bind (ok fj sj) (try-joker-stack-pair top top-jval c1 c2)
+                (when ok
+                  (if (string= (card-rank c2) "ACE")
+                      (return-from find-best-joker-recovery
+                        (list :choice "STACK" :idx1 i1 :idx2 i2 :score 100000 :wins-p t))
+                      (let* ((second-eff (or sj (card-rank c2)))
+                             (second-ord (get-rank-ordinal second-eff))
+                             (new-dist (if second-ord (distance-to-ace second-ord) 13)))
+                        (when (< new-dist cur-dist)
+                          (let* ((sim1 (clone-card c1))
+                                 (sim2 (clone-card c2)))
+                            (when fj (setf (card-joker-as sim1) fj))
+                            (when sj (setf (card-joker-as sim2) sj))
+                            (let ((sim-four (top-four-in-order-p (cons sim2 (cons sim1 (player-stack me))))))
+                              (when (or (= lvl 1)
+                                        (<= new-dist 1)
+                                        (not sim-four)
+                                        (and (>= lvl 8) (all-tens-accounted-for-p state me)))
+                                (let ((score (+ 85 (* (- cur-dist new-dist) 18))))
+                                  (when (or (null best) (> score (getf best :score)))
+                                    (setf best (list :choice "STACK" :idx1 i1 :idx2 i2 :score score :wins-p nil))))))))))))))))
+      ;; 2) Evaluate 1-card HAND pulls
+      (loop for i1 from start below len do
+        (let* ((c (nth i1 d))
+               (score (score-queen-keep-card c state me lvl missing-ords)))
+          (when (or (null best) (> score (getf best :score)))
+            (setf best (list :choice "HAND" :idx1 i1 :idx2 nil :score score :wins-p nil)))))
+      best)))
 
 (defun build-effect-payload (card-rank me state lvl)
-  (let ((opp (cond ((= lvl 5) (get-highest-hoarder-opp state me))
-                   ((>= lvl 2) (get-highest-threat-opp state me))
-                   (t (get-highest-stack-opp state me)))))
-    (cond
-      ((string= card-rank "SEVEN")
-       (let ((hand (player-hand me))
-             (card-idx 0)
-             (best-score -1000)
-             (best-target opp))
-         (dolist (target-p (game-players state))
-           (when (not (string= (player-id target-p) (player-id me)))
-             (loop for i from 0 below (length hand) do
-                   (let* ((c (nth i hand))
-                          (r (card-rank c)))
-                     (when (not (string= r "JOKER"))
-                       (let ((score (evaluate-seven-giveaway-card c target-p)))
-                         (when (> score best-score)
-                           (setf best-score score)
-                           (setf card-idx i)
-                           (setf best-target target-p))))))))
-         (format nil "{\"player\":\"~A\", \"target-id\":\"~A\", \"card-idx\":~A}" 
-                 (player-id me) (if best-target (player-id best-target) "") card-idx)))
-      ((string= card-rank "EIGHT")
-       (let ((eight-opp (get-best-eight-target-opp state me opp)))
-         (format nil "{\"player\":\"~A\", \"target-id\":\"~A\", \"choice\":\"~A\"}"
+  (cond
+    ((string= card-rank "SEVEN")
+     (multiple-value-bind (total target-p card-idx raw)
+         (find-best-seven-choice state me lvl)
+       (declare (ignore total raw))
+       (let ((fallback-opp (or target-p (get-highest-threat-opp state me))))
+         (format nil "{\"player\":\"~A\", \"target-id\":\"~A\", \"card-idx\":~A}"
                  (player-id me)
-                 (if eight-opp (player-id eight-opp) "")
-                 (if eight-opp (get-discard-choice-8 state me eight-opp lvl) "HAND"))))
-      ((string= card-rank "TEN")
-       (let* ((ten-opp (or (get-best-ten-target-opp state me lvl) opp))
-              (choice (if (and ten-opp (top-four-in-order-p (player-stack ten-opp))) "STACK" "DISCARD")))
-         (format nil "{\"player\":\"~A\", \"target-id\":\"~A\", \"choice\":\"~A\"}" 
-                 (player-id me) (if ten-opp (player-id ten-opp) "") choice)))
-      ((string= card-rank "QUEEN")
-       (let* ((effect (game-effect-state state))
-              (cards (cdr (assoc :cards effect)))
-              (num-cards (length cards))
-              (keep-count (min (or (cdr (assoc :keep-count effect))
-                                   (queen-keep-count (length (game-players state))))
-                               num-cards))
-              (my-ideal (cpu-ideal-next-ordinal (first (player-stack me)) (player-joker-val me)))
-              (next-p (get-next-player state me))
-              (next-ideal (when next-p (cpu-ideal-next-ordinal (first (player-stack next-p)) (player-joker-val next-p))))
-              (scored nil))
-         (loop for i from 0 below num-cards do
-               (let* ((c (nth i cards))
-                      (r (card-rank c))
-                      (c-ord (get-rank-ordinal r))
-                      (score (cond
-                               ((and (= lvl 5) (string= r "EIGHT")) 100) ; L5 digs for 8
-                               ((and (= lvl 4) (member r '("EIGHT" "TEN" "THREE" "FIVE") :test #'string=)) 50) ; L4 digs for hoard cards
-                               ((and (= lvl 3) (member r '("SEVEN" "JACK" "FOUR") :test #'string=)) 50) ; L3 digs for disruption
-                               ((string= r "JOKER") 80)
-                               (t (or c-ord 0)))))
-                 (when (and my-ideal c-ord (= c-ord my-ideal))
-                   (incf score 90))
-                 (when (>= lvl 7)
-                   (when (and next-ideal c-ord (= c-ord next-ideal))
-                     (incf score 50))
-                   (when (and (null (player-hand me)) (string= r "EIGHT"))
-                     (incf score 100)))
-                 (push (cons i score) scored)))
-         (setf scored (sort scored #'> :key #'cdr))
-         (let* ((keep-indices (mapcar #'car (subseq scored 0 keep-count)))
-                (put-back-indices (loop for i from 0 below num-cards
-                                        unless (member i keep-indices)
-                                        collect i)))
-           (when (and (>= lvl 7) (>= (length put-back-indices) 2))
-             (flet ((danger-to-next (idx)
-                      (let* ((c (nth idx cards))
-                             (r (card-rank c))
-                             (c-ord (get-rank-ordinal r))
-                             (danger 0))
-                        (when (and next-ideal c-ord (= c-ord next-ideal))
-                          (incf danger 100))
-                        (when (string= r "JOKER")
-                          (incf danger 80))
-                        (when (string= r "FOUR")
-                          (incf danger 60))
-                        (when (and (null (player-hand me)) (string= r "EIGHT"))
-                          (incf danger 50))
-                        danger)))
-               (setf put-back-indices (sort put-back-indices #'< :key #'danger-to-next))))
-           (format nil "{\"player\":\"~A\", \"keepIndices\":[~{~A~^,~}], \"putBackIndices\":[~{~A~^,~}]}"
-                   (player-id me) keep-indices put-back-indices))))
-      ((string= card-rank "JOKER")
-       ;; Pick a prior discard (index >= 1; index 0 is the Joker just discarded!)
-       (let* ((d (player-discard me))
-              (prior (rest d))
-              (idx (when prior
-                     (if (>= lvl 3)
-                         (let ((q-pos (position "QUEEN" prior :key #'card-rank :test #'string=))
-                               (e-pos (position "EIGHT" prior :key #'card-rank :test #'string=)))
-                           (1+ (or q-pos e-pos 0)))
-                         1))))
-         (format nil "{\"player\":\"~A\", \"choice\":\"HAND\", \"card-idx-1\":~A}" (player-id me) (or idx 1))))
-      (t "{}"))))
+                 (if fallback-opp (player-id fallback-opp) "")
+                 (or card-idx 0)))))
+    ((string= card-rank "EIGHT")
+     (multiple-value-bind (eight-opp zone) (select-best-eight-choice state me lvl)
+       (format nil "{\"player\":\"~A\", \"target-id\":\"~A\", \"choice\":\"~A\"}"
+               (player-id me)
+               (if eight-opp (player-id eight-opp) "")
+               (or zone "HAND"))))
+    ((string= card-rank "TEN")
+     (let* ((opp (get-highest-threat-opp state me))
+            (ten-opp (or (get-best-ten-target-opp state me lvl) opp))
+            (choice (if (and ten-opp (top-four-in-order-p (player-stack ten-opp))) "STACK" "DISCARD")))
+       (format nil "{\"player\":\"~A\", \"target-id\":\"~A\", \"choice\":\"~A\"}"
+               (player-id me)
+               (if ten-opp (player-id ten-opp) "")
+               choice)))
+    ((string= card-rank "QUEEN")
+     (let* ((effect (game-effect-state state))
+            (cards (cdr (assoc :cards effect)))
+            (keep-count (or (cdr (assoc :keep-count effect))
+                            (queen-keep-count (length (game-players state))))))
+       (multiple-value-bind (keep-indices put-back-indices)
+           (choose-queen-resolution state me lvl cards keep-count)
+         (format nil "{\"player\":\"~A\", \"keepIndices\":[~{~A~^,~}], \"putBackIndices\":[~{~A~^,~}]}"
+                 (player-id me) keep-indices put-back-indices))))
+    ((string= card-rank "JOKER")
+     (let ((rec (find-best-joker-recovery state me lvl :discard-start-idx 1)))
+       (if (and rec (string= (getf rec :choice) "STACK"))
+           (format nil "{\"player\":\"~A\", \"choice\":\"STACK\", \"card-idx-1\":~A, \"card-idx-2\":~A}"
+                   (player-id me) (getf rec :idx1) (getf rec :idx2))
+           (format nil "{\"player\":\"~A\", \"choice\":\"HAND\", \"card-idx-1\":~A}"
+                   (player-id me) (if rec (getf rec :idx1) 1)))))
+    (t "{}")))
 
-(defun choose-best-direction (hand top-ord)
-  (let* ((steps-up (mod (- 0 top-ord) 13))
-         (steps-up (if (= steps-up 0) 13 steps-up))
-         (steps-down (mod (- top-ord 0) 13))
-         (steps-down (if (= steps-down 0) 13 steps-down))
-         (count-up 0)
-         (count-down 0))
-    (loop for i from 1 to steps-up do
-          (let ((target-ord (mod (+ top-ord i) 13)))
-            (when (find target-ord hand :key (lambda (c) (if (string= (card-rank c) "JOKER") -1 (get-rank-ordinal (card-rank c)))))
-              (incf count-up))))
-    (loop for i from 1 to steps-down do
-          (let ((target-ord (mod (- top-ord i) 13)))
-            (when (find target-ord hand :key (lambda (c) (if (string= (card-rank c) "JOKER") -1 (get-rank-ordinal (card-rank c)))))
-              (incf count-down))))
-    (let* ((eff-up (- steps-up count-up))
-           (eff-down (- steps-down count-down)))
-      (if (< eff-down eff-up)
-          :down
-          (if (< eff-up eff-down)
-              :up
-              (if (< steps-down steps-up)
-                  :down
-                  :up))))))
-
-(defun get-stack-direction (stack)
-  (let ((non-jokers nil))
-    (loop for c in stack
-          for i from 0
-          for eff-rank = (effective-card-rank c)
-          for ord = (when eff-rank (get-rank-ordinal eff-rank))
-          when ord
-          do (push (cons i ord) non-jokers))
-    (setf non-jokers (nreverse non-jokers))
-    (if (< (length non-jokers) 2)
-        nil
-        (let* ((first-nj (first non-jokers))
-               (second-nj (second non-jokers))
-               (i (car first-nj))
-               (ord1 (cdr first-nj))
-               (j (car second-nj))
-               (ord2 (cdr second-nj))
-               (diff-idx (- j i)))
-          (cond
-            ((= (mod (- ord1 ord2) 13) (mod diff-idx 13)) :up)
-            ((= (mod (- ord1 ord2) 13) (mod (- 0 diff-idx) 13)) :down)
-            (t nil))))))
-
-(defun find-valid-play (hand stack joker-val &optional lock-stack-dir)
-  ;; Returns (index . proposed-joker-val) of first valid play
-  (let* ((top (first stack))
-         (eff-top (when top (effective-card-rank top joker-val)))
-         (top-ord (when eff-top (get-rank-ordinal eff-top)))
-         (dir (when top-ord
-                (if (and lock-stack-dir (>= (length stack) 2))
-                    (or (get-stack-direction stack) (choose-best-direction hand top-ord))
-                    (choose-best-direction hand top-ord)))))
-    (loop for i from 0 below (length hand) do
-          (let* ((c (nth i hand))
-                 (r (card-rank c)))
-            (if (string= r "JOKER")
-                ;; try bridging
-                (dolist (v '("ACE" "TWO" "THREE" "FOUR" "FIVE" "SIX" "SEVEN" "EIGHT" "NINE" "TEN" "JACK" "QUEEN" "KING"))
-                  (when (not (member v '("TWO" "ACE" "KING") :test #'string=))
-                    (when (can-play-on top c joker-val v)
-                      (let* ((v-ord (get-rank-ordinal v))
-                             (is-valid-dir (or (null dir)
-                                               (null top-ord)
-                                               (if (eq dir :up)
-                                                   (= (mod (- v-ord top-ord) 13) 1)
-                                                   (= (mod (- top-ord v-ord) 13) 1)))))
-                        (when is-valid-dir
-                          (return-from find-valid-play (cons i v)))))))
-                ;; normal card
-                (when (can-play-on top c joker-val nil)
-                  (let* ((c-ord (get-rank-ordinal r))
-                         (is-valid-dir (or (null dir)
-                                           (null top-ord)
-                                           (if (eq dir :up)
-                                               (= (mod (- c-ord top-ord) 13) 1)
-                                               (= (mod (- top-ord c-ord) 13) 1)))))
-                    (when is-valid-dir
-                      (return-from find-valid-play (cons i nil))))))))
-    nil))
-
+;;; --- Discard Scoring & Urgent Defense ---
 (defun score-discard-card (r c state me opp lvl kamikaze top-ord dir val hand)
-  (if (member r '("ACE" "TWO" "KING") :test #'string=)
-      -1000000
-      (progn
-        (cond
-          ((string= r "JOKER") (setf val (- val 60)))
-          ((member r '("THREE" "FIVE") :test #'string=) 
-           (incf val (cond ((= lvl 4) 30) ((= lvl 2) 20) (t 10)))) ; Hoarder & Sandbagger values draw
-          ((string= r "FOUR")
-           (incf val (cond ((= lvl 3) 28) (t 22)))) ; Skip back to self (extra turn)
-          ((member r '("SIX" "NINE") :test #'string=)
-           (incf val (+ (cond ((= lvl 3) 15) (t 8))
-                        (* 4 (1- (six-nine-skip-count (length (game-players state)))))))) ; Scales with player count
-          ((string= r "SEVEN") 
-           (if (valid-seven-p state c)
-               (let ((best-give (if opp (best-seven-giveaway-score hand opp) -1000))
-                     (has-valid-give (some (lambda (hc) (and (not (eq hc c)) (not (string= (card-rank hc) "ACE")) (not (string= (card-rank hc) "JOKER")))) hand)))
-                 (if (and has-valid-give (>= best-give 0))
-                     (let ((base-val (cond 
-                                       ((and (= lvl 5) opp (>= (length (player-hand opp)) 6)) -10) ; Devalues 7 against hoarders (they have no stack)
-                                       ((= lvl 4) 5)   ; L4 devalues 7 to avoid attention
-                                       ((= lvl 3) 30)  ; L3 values 7 highly to ruin stacks
-                                       (t 15))))       ; Base
-                       (incf val (+ base-val (floor best-give))))
-                     (setf val -1000000)))
-               (decf val 5)))
-          ((string= r "TEN")
-           (if (some (lambda (p2) (and (not (string= (player-id p2) (player-id me))) (top-four-in-order-p (player-stack p2)))) (game-players state))
-               (incf val (cond ((= lvl 4) 30) ((= lvl 2) 25) (t 20))) ; Stealing to hand helps L4 & L2
-               (setf val -1000000)))
-          ((string= r "EIGHT")
-           (if (any-valid-eight-target-p state me)
-               (incf val (cond
-                           ((and (= lvl 5) opp (>= (length (player-hand opp)) 6)) 40) ; Anti-hoarder extreme value
-                           ((= lvl 4) 30) ; Hoarder values steal to build hand
-                           ((= lvl 2) 25) ; Sandbagger values steal
-                           (t 20)))
-               (setf val -1000000)))
-          ((string= r "QUEEN")
-           (incf val (+ (cond ((or (= lvl 4) (= lvl 5)) 25) (t 12))
-                        (* 6 (1- (queen-keep-count (length (game-players state)))))))) ; L4/L5 use Q heavily to dig; scales with player count
-          ((string= r "JACK") 
-           (incf val (cond ((and (= lvl 3) (<= (length (game-players state)) 2)) 15)
-                           ((= lvl 3) 12) 
-                           (t 5)))) ; L3 likes skip/reverse
-          (t (decf val 5)))
-        
-        ;; L8, L9, L10 adjustments
-        (when (= lvl 8)
-          ;; Information Tracker: penalizes 7 and 8 slightly to avoid using them randomly unless Kamikaze
-          (when (and (member r '("SEVEN" "EIGHT") :test #'string=) (not kamikaze))
-            (decf val 10)))
-        (when (= lvl 9)
-          ;; Meta-Manipulator: Noise-Maker & Ghost. Heavily values 3s and 5s to churn deck, randomly boosts others
-          (when (member r '("THREE" "FIVE") :test #'string=)
-            (incf val 35))
-          (when (member r '("TEN" "JACK" "QUEEN") :test #'string=)
-            (incf val (random 15))))
-        (when (= lvl 10)
-          ;; Nash Approximator: Flawless defense and Alliance Builder (avoids hitting 2nd place if L10 is 3rd, effectively letting them fight)
-          (let* ((top-opp (get-highest-threat-opp state me))
-                 (opp-dist (if top-opp (stack-distance (player-stack top-opp) (player-joker-val top-opp)) 14)))
-            (when (and top-opp (<= opp-dist 2) (member r '("JACK" "SIX" "NINE" "FOUR") :test #'string=))
-              (incf val 50))))
-        
-        ;; Sequence card protection (allow discarding redundant duplicate copies)
-        (when (and top-ord dir (not (string= r "JOKER")))
-          (let* ((c-ord (get-rank-ordinal r))
-                 (is-needed (if (eq dir :up)
-                                (> c-ord top-ord)
-                                (and (> c-ord 0) (< c-ord top-ord))))
-                 (copy-count (count r hand :key #'card-rank :test #'string=)))
-            (if (and is-needed (<= copy-count 1))
-                (if kamikaze
-                    (decf val 50)
-                    (decf val 500))
-                (incf val 2))))
-        val)))
+  (when (member r '("ACE" "TWO" "KING") :test #'string=)
+    (return-from score-discard-card -1000000))
+  (let* ((num-players (length (game-players state)))
+         (deck-size (length (game-deck state)))
+         (urgent-opp (get-most-urgent-threat-opp state me 2 lvl))
+         (my-dist (stack-distance (player-stack me) (player-joker-val me))))
+    (cond
+      ((string= r "JOKER")
+       (if (null (player-discard me))
+           (return-from score-discard-card -1000000)
+           (let ((rec (find-best-joker-recovery state me lvl :discard-start-idx 0)))
+             (cond
+               ((and rec (getf rec :wins-p))
+                (return-from score-discard-card 100000))
+               ((and rec (>= lvl 3) (= my-dist 1) (>= (getf rec :score 0) 68))
+                (incf val 45))
+               ((and rec (>= lvl 6) (string= (getf rec :choice) "STACK") (>= (getf rec :score 0) 95))
+                (incf val 35))
+               (t (decf val 60))))))
+      ((string= r "THREE")
+       (incf val (cond ((= lvl 9) 48)
+                       ((= lvl 4) 36)
+                       ((= lvl 2) 26)
+                       ((>= lvl 6) 24)
+                       (t 15)))
+       (when (and (= lvl 9) (<= deck-size 5))
+         (incf val 20)))
+      ((string= r "FIVE")
+       (incf val (cond ((= lvl 9) 36)
+                       ((= lvl 4) 26)
+                       ((= lvl 2) 18)
+                       ((>= lvl 6) 16)
+                       (t 10)))
+       (when (and (= lvl 9) (<= deck-size 5))
+         (incf val 20)))
+      ((string= r "FOUR")
+       (incf val (+ 34 (cond ((>= lvl 6) 14)
+                             ((member lvl '(3 4 5)) 8)
+                             (t 0)))))
+      ((member r '("SIX" "NINE") :test #'string=)
+       (if (= num-players 2)
+           (incf val (if (>= lvl 2) 32 14))
+           (progn
+             (incf val (+ (if (= lvl 3) 14 8)
+                          (* 5 (1- (six-nine-skip-count num-players)))))
+             (when (>= lvl 3)
+               (let ((lands-on-winner
+                       (some (lambda (p2)
+                               (and (not (string= (player-id p2) (player-id me)))
+                                    (<= (stack-distance (player-stack p2) (player-joker-val p2)) 2)
+                                    (six-nine-lands-on-opp-p state me p2)))
+                             (game-players state)))
+                     (skips-threat
+                       (or (and opp (six-nine-skips-opp-p state me opp))
+                           (and urgent-opp (six-nine-skips-opp-p state me urgent-opp)))))
+                 (cond
+                   (lands-on-winner (decf val 250))
+                   (skips-threat (incf val 28))))))))
+      ((string= r "JACK")
+       (if (= num-players 2)
+           (incf val (if (>= lvl 2) 32 12))
+           (progn
+             (incf val (if (= lvl 3) 12 5))
+             (when (>= lvl 3)
+               (cond
+                 ((any-imminent-winner-at-offset-p state me -1 2)
+                  (decf val 250))
+                 ((and (or urgent-opp opp)
+                       (jack-good-against-opp-p state me (or urgent-opp opp)))
+                  (incf val 26)))))))
+      ((string= r "SEVEN")
+       (if (not (valid-seven-p state c))
+           (return-from score-discard-card -1000000)
+           (multiple-value-bind (best-total best-target best-idx best-raw)
+               (find-best-seven-choice state me lvl c)
+             (declare (ignore best-idx))
+             (if (and best-target (> best-raw 0))
+                 (let ((base-val (cond
+                                   ((and (= lvl 5) best-target (>= (length (player-hand best-target)) 6)
+                                         (> (stack-distance (player-stack best-target) (player-joker-val best-target)) 5))
+                                    -10)
+                                   ((= lvl 4) -10)
+                                   ((= lvl 3) 30)
+                                   ((>= lvl 6) 22)
+                                   (t 15))))
+                   (incf val (+ base-val (min 45 (max 0 (floor best-total 5))))))
+                 (return-from score-discard-card -1000000)))))
+      ((string= r "TEN")
+       (if (not (any-valid-ten-target-p state me))
+           (return-from score-discard-card -1000000)
+           (multiple-value-bind (ten-opp ten-score) (get-best-ten-target-opp state me lvl)
+             (declare (ignore ten-opp))
+             (incf val (+ (cond ((= lvl 4) 32)
+                                ((= lvl 2) 25)
+                                ((>= lvl 6) 28)
+                                (t 20))
+                          (if (and (>= lvl 6) (>= ten-score 500)) 45 0))))))
+      ((string= r "EIGHT")
+       (if (not (any-valid-eight-target-p state me))
+           (return-from score-discard-card -1000000)
+           (multiple-value-bind (eight-opp eight-zone eight-score)
+               (select-best-eight-choice state me lvl)
+             (incf val (cond
+                         ((and (= lvl 5) eight-opp (>= (length (player-hand eight-opp)) 6)) 45)
+                         ((= lvl 4) 30)
+                         ((= lvl 2) 25)
+                         (t 20)))
+             (when (and (>= lvl 6) (string= eight-zone "STACK") (>= eight-score 120))
+               (incf val 45)))))
+      ((string= r "QUEEN")
+       (let ((keeps (queen-keep-count num-players)))
+         (incf val (+ (cond ((member lvl '(4 5 6 7 10)) 26)
+                            (t 14))
+                      (* 8 (1- keeps))
+                      (if (>= lvl 5) (* 3 (- num-players keeps)) 0)))))
+      (t (decf val 5)))
+    ;; L8 precision penalty against wasting random 7/8 when not urgent
+    (when (and (= lvl 8) (not kamikaze))
+      (when (string= r "SEVEN") (decf val 10))
+      (when (string= r "EIGHT")
+        (multiple-value-bind (eight-opp eight-zone eight-score)
+            (select-best-eight-choice state me lvl)
+          (declare (ignore eight-opp eight-zone))
+          (when (< eight-score 100) (decf val 10)))))
+    ;; L9 Meta-Manipulator noise boost (mild randomness without overriding hard rules)
+    (when (and (= lvl 9) (member r '("TEN" "JACK" "QUEEN") :test #'string=))
+      (incf val (random 12)))
+    ;; L10 Nash urgent defensive boost for seat-safe skips
+    (when (and (= lvl 10) urgent-opp (<= (stack-distance (player-stack urgent-opp) (player-joker-val urgent-opp)) 2))
+      (cond
+        ((string= r "FOUR") (incf val 55))
+        ((and (member r '("SIX" "NINE") :test #'string=)
+              (or (= num-players 2) (six-nine-skips-opp-p state me urgent-opp)))
+         (incf val 50))
+        ((and (string= r "JACK") (jack-good-against-opp-p state me urgent-opp))
+         (incf val 48))))
+    ;; Sequence card protection (allow discarding redundant duplicate copies)
+    (when (and top-ord dir (not (string= r "JOKER")))
+      (let* ((c-ord (get-rank-ordinal r))
+             (is-needed (if (eq dir :up)
+                            (> c-ord top-ord)
+                            (and (> c-ord 0) (< c-ord top-ord))))
+             (copy-count (count r hand :key #'card-rank :test #'string=)))
+        (if (and is-needed (<= copy-count 1))
+            (if kamikaze
+                (decf val 50)
+                (decf val 500))
+            (incf val 2))))
+    ;; L8-L10 Card-counting denial protection
+    (when (and (>= lvl 8) (not kamikaze) opp (holds-sole-denial-card-p c state me opp))
+      (decf val 400))
+    ;; L9-L10 Hand-buffer shield against opponent 8 steals
+    (when (and (>= lvl 9)
+               (not kamikaze)
+               (<= (length hand) 2)
+               (> (live-unseen-rank-count "EIGHT" state me) 0)
+               (some (lambda (hc)
+                       (and (not (eq hc c))
+                            (or (string= (card-rank hc) "ACE")
+                                (string= (card-rank hc) "JOKER"))))
+                     hand)
+               (< val 35))
+      (decf val 40))
+    val))
 
 (defun find-best-discard (hand state me lvl)
-  ;; Returns index of card to discard, or nil if none should be discarded
+  "Returns (values best-idx best-val) or (values nil best-val)."
   (let* ((best-idx nil)
          (best-val -1000000)
          (stack (player-stack me))
@@ -1570,325 +2350,521 @@
          (eff-top (when top (effective-card-rank top (player-joker-val me))))
          (top-ord (when eff-top (get-rank-ordinal eff-top)))
          (dir (when top-ord
-                (choose-best-direction hand top-ord)))
-         (opp (cond ((= lvl 5) (get-highest-hoarder-opp state me)) ((>= lvl 2) (get-highest-threat-opp state me)) (t (get-highest-stack-opp state me))))
-         (kamikaze (let ((opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
-                     (<= opp-dist 2))))
+                (choose-best-direction hand top-ord state me (>= lvl 8))))
+         (opp (cond ((= lvl 5) (get-highest-hoarder-opp state me))
+                    ((>= lvl 2) (get-highest-threat-opp state me))
+                    (t (get-highest-stack-opp state me))))
+         (kamikaze (let ((urgent (get-most-urgent-threat-opp state me 2 lvl)))
+                     (not (null urgent)))))
     (loop for i from 0 below (length hand) do
-          (let* ((c (nth i hand))
-                 (r (card-rank c))
-                 (val (if (= lvl 0) (random 10) 0))
-                 (final-val (score-discard-card r c state me opp lvl kamikaze top-ord dir val hand)))
-            (when (or (null best-idx) (> final-val best-val))
-              (setf best-val final-val)
-              (setf best-idx i))))
+      (let* ((c (nth i hand))
+             (r (card-rank c))
+             (val (if (= lvl 0) (random 10) 0))
+             (final-val (score-discard-card r c state me opp lvl kamikaze top-ord dir val hand)))
+        (when (or (null best-idx) (> final-val best-val))
+          (setf best-val final-val
+                best-idx i))))
     (if (> best-val 0)
-        best-idx
-        nil)))
+        (values best-idx best-val)
+        (values nil best-val))))
 
 (defun make-discard-action (state p lvl)
-  (let ((idx (find-best-discard (player-hand p) state p lvl)))
+  (multiple-value-bind (idx) (find-best-discard (player-hand p) state p lvl)
     (if idx
         (list "discard" idx)
         (list "skip"))))
 
-;; --- K-Level Strategies ---
-(defun should-stop-at-3-p (p)
-  ;; Micro-tactic: Stop at 3 cards in stack to avoid 10s, unless we can burst to win
-  (and (>= (length (player-stack p)) 3)
-       (< (length (player-hand p)) (stack-distance (player-stack p) (player-joker-val p)))))
+(defun choose-urgent-defense-discard (state p urgent-opp lvl)
+  (when (or (null urgent-opp) (player-has-played-to-stack p))
+    (return-from choose-urgent-defense-discard nil))
+  (let* ((hand (player-hand p))
+         (num-players (length (game-players state)))
+         (best-idx nil)
+         (best-score 50))
+    (loop for i from 0 below (length hand) do
+      (let* ((c (nth i hand))
+             (r (card-rank c))
+             (score -500))
+        (cond
+          ((string= r "FOUR")
+           (setf score (if (>= lvl 6) 140 120)))
+          ((member r '("SIX" "NINE") :test #'string=)
+           (cond
+             ((= num-players 2) (setf score 118))
+             ((six-nine-skips-opp-p state p urgent-opp) (setf score 110))
+             ((six-nine-lands-on-opp-p state p urgent-opp) (setf score -500))
+             (t (setf score 25))))
+          ((string= r "JACK")
+           (cond
+             ((= num-players 2) (setf score 118))
+             ((jack-good-against-opp-p state p urgent-opp) (setf score 108))
+             ((any-imminent-winner-at-offset-p state p -1 2) (setf score -500))
+             (t (setf score 20))))
+          ((string= r "TEN")
+           (when (top-four-in-order-p (player-stack urgent-opp))
+             (setf score 135)))
+          ((string= r "SEVEN")
+           (when (valid-seven-p state c)
+             (let ((best-raw -1000))
+               (dolist (hc hand)
+                 (unless (or (eq hc c) (member (card-rank hc) '("ACE" "JOKER") :test #'string=))
+                   (setf best-raw (max best-raw (evaluate-seven-giveaway-card hc urgent-opp)))))
+               (when (> best-raw 0)
+                 (setf score 125)))))
+          ((string= r "EIGHT")
+           (when (or (> (length (player-hand urgent-opp)) 0)
+                     (> (length (player-stack urgent-opp)) 1))
+             (setf score 95))))
+        (when (> score best-score)
+          (setf best-score score
+                best-idx i))))
+    (when best-idx
+      (list "discard" best-idx))))
 
+;;; --- Shared Turn-Level Tactical Helpers ---
+(defun find-safe-ability-idx (state p rank-name lvl)
+  (let* ((hand (player-hand p))
+         (missing (hand-missing-path-ordinals state p :count-cards-p (>= lvl 8)))
+         (copy-count (count rank-name hand :key #'card-rank :test #'string=)))
+    (loop for c in hand
+          for i from 0
+          when (string= (card-rank c) rank-name)
+          do (let ((ord (get-rank-ordinal rank-name)))
+               (when (or (> copy-count 1)
+                         (not (member ord missing)))
+                 (return-from find-safe-ability-idx i))))
+    nil))
 
+(defun try-lethal-turn-action (state p lvl)
+  "Returns immediate winning action (stack burst or Joker 2-card discard win) if available."
+  (let ((chain (best-hand-chain-info (player-hand p) (player-stack p) (player-joker-val p)
+                                     :lock-dir (player-has-played-to-stack p)
+                                     :state state
+                                     :me p
+                                     :count-cards-p (>= lvl 8))))
+    (when (getf chain :reaches-ace-p)
+      (let ((play (getf chain :first-play)))
+        (when play
+          (return-from try-lethal-turn-action (list "play" (car play) (cdr play)))))))
+  (when (and (>= lvl 3) (not (player-has-played-to-stack p)))
+    (let ((j-idx (position "JOKER" (player-hand p) :key #'card-rank :test #'string=)))
+      (when j-idx
+        (let ((rec (find-best-joker-recovery state p lvl :discard-start-idx 0)))
+          (when (and rec (getf rec :wins-p))
+            (return-from try-lethal-turn-action (list "discard" j-idx)))))))
+  nil)
+
+(defun try-free-tempo-action (state p lvl)
+  "Discards off-path FOUR (or 6/9/J in 2P) for free extra draw + retained turn."
+  (when (player-has-played-to-stack p)
+    (return-from try-free-tempo-action nil))
+  (let ((four-idx (find-safe-ability-idx state p "FOUR" lvl)))
+    (when four-idx
+      (return-from try-free-tempo-action (list "discard" four-idx))))
+  (when (= (length (game-players state)) 2)
+    (dolist (r '("NINE" "SIX" "JACK"))
+      (let ((idx (find-safe-ability-idx state p r lvl)))
+        (when idx
+          (return-from try-free-tempo-action (list "discard" idx))))))
+  nil)
+
+;;; --- K-Level Strategies (L0-L10) ---
 (defun cpu-level-0-turn (state p)
-  ;; L0: Play random valid card, or random discard
-  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p))))
+  ;; L0: Random / naive valid play or discard
+  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                               (player-has-played-to-stack p) 0 state p)))
     (if play
         (list "play" (car play) (cdr play))
         (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 0)))))
 
 (defun cpu-level-1-turn (state p)
-  ;; L1: Greedy. Always play to stack if possible. Else discard best card.
-  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p))))
+  ;; L1: Greedy rusher. Always plays to stack if possible (conserving Jokers behind real cards).
+  (let ((lethal (try-lethal-turn-action state p 1)))
+    (when lethal (return-from cpu-level-1-turn lethal)))
+  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                               (player-has-played-to-stack p) 1 state p)))
     (if play
         (list "play" (car play) (cdr play))
         (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 1)))))
 
 (defun cpu-level-2-turn (state p)
-  ;; L2: Sandbagger. Holds cards if stack is low unless it has burst.
-  (let ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
-        (hand-size (length (player-hand p)))
-        (dist (stack-distance (player-stack p) (player-joker-val p))))
+  ;; L2: Sandbagger. Stops before 4-in-order and builds hand with card-builders when far.
+  (let ((lethal (try-lethal-turn-action state p 2)))
+    (when lethal (return-from cpu-level-2-turn lethal)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                                (player-has-played-to-stack p) 2 state p))
+         (hand-size (length (player-hand p)))
+         (dist (stack-distance (player-stack p) (player-joker-val p)))
+         (expose (would-expose-to-ten-p state p play)))
     (if play
-        (if (or (and (> dist 5) (< hand-size 5) (not (player-has-played-to-stack p)))
-                (should-stop-at-3-p p))
-            (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 2))
-            (list "play" (car play) (cdr play)))
+        (cond
+          (expose
+           (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 2)))
+          ((and (> dist 5) (< hand-size 5) (not (player-has-played-to-stack p)))
+           (multiple-value-bind (disc-idx) (find-best-discard (player-hand p) state p 2)
+             (if disc-idx
+                 (list "discard" disc-idx)
+                 (list "play" (car play) (cdr play)))))
+          (t (list "play" (car play) (cdr play))))
         (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 2)))))
 
 (defun cpu-level-3-turn (state p)
-  ;; L3: Mastermind. Knows L2 sandbags. Balances stack and hand.
-  ;; Implements Endgame King-Making and Threat disruption.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
+  ;; L3: Mastermind / Disruptor. Seat-aware defense & threat policing.
+  (let ((lethal (try-lethal-turn-action state p 3)))
+    (when lethal (return-from cpu-level-3-turn lethal)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                                (player-has-played-to-stack p) 3 state p))
+         (urgent (get-most-urgent-threat-opp state p 2 3))
          (opp (get-highest-threat-opp state p))
          (opp-threat-val (if opp (opp-threat opp (player-joker-val opp)) 0))
-         (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
-    (if (and opp (<= opp-dist 2) (not (player-has-played-to-stack p)))
-        ;; Endgame King-Making: Opponent is about to win! Kamikaze!
-        ;; Discard a Reverse (J) or Skip (4,6,9) to manipulate turn order away from them.
-        (let ((j-idx (position "JACK" (player-hand p) :key #'card-rank :test #'string=))
-              (skip-idx (or (position "FOUR" (player-hand p) :key #'card-rank :test #'string=)
-                            (position "NINE" (player-hand p) :key #'card-rank :test #'string=)
-                            (position "SIX" (player-hand p) :key #'card-rank :test #'string=))))
-          (cond
-            (j-idx (list "discard" j-idx))
-            (skip-idx (list "discard" skip-idx))
-            (t (if play (list "play" (car play) (cdr play)) (make-discard-action state p 3)))))
-        ;; Normal L3 logic
-        (if play
-            (if (or (and (> opp-threat-val 15) (not (player-has-played-to-stack p)))
-                    (should-stop-at-3-p p))
-                (if (and (player-has-played-to-stack p) (should-stop-at-3-p p))
-                    (list "skip")
-                    ;; If opponent is huge threat, use tactical discard like 7, 8 or 10 if we have it!
-                    (let ((seven-idx (position-if (lambda (c) (and (string= (card-rank c) "SEVEN") (valid-seven-p state c))) (player-hand p)))
-                          (eight-idx (position "EIGHT" (player-hand p) :key #'card-rank :test #'string=))
-                          (ten-idx (position "TEN" (player-hand p) :key #'card-rank :test #'string=)))
-                      (cond
-                        ((and seven-idx (> (best-seven-giveaway-score (player-hand p) opp) 10))
-                         (list "discard" seven-idx))
-                        (eight-idx (list "discard" eight-idx))
-                        ((and ten-idx (some (lambda (p2) (and (not (string= (player-id p2) (player-id p))) (top-four-in-order-p (player-stack p2)))) (game-players state)))
-                         (list "discard" ten-idx))
-                        (t (if (should-stop-at-3-p p)
-                               (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 3))
-                               (list "play" (car play) (cdr play)))))))
-                ;; Otherwise play normally, unless baiting (could hold if we wanted, but play for now)
-                (list "play" (car play) (cdr play)))
-            ;; No play available, discard strategically
-            (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 3))))))
+         (expose (would-expose-to-ten-p state p play)))
+    (when (and urgent (not (player-has-played-to-stack p)))
+      (let ((def (choose-urgent-defense-discard state p urgent 3)))
+        (when def (return-from cpu-level-3-turn def))))
+    (if play
+        (cond
+          ((and (> opp-threat-val 15) (not (player-has-played-to-stack p)))
+           (multiple-value-bind (s-total s-target s-idx s-raw) (find-best-seven-choice state p 3)
+             (declare (ignore s-target s-idx))
+             (let ((seven-idx (position-if (lambda (c)
+                                             (and (string= (card-rank c) "SEVEN")
+                                                  (valid-seven-p state c)))
+                                           (player-hand p)))
+                   (eight-idx (when (any-valid-eight-target-p state p)
+                                (position "EIGHT" (player-hand p) :key #'card-rank :test #'string=)))
+                   (ten-idx (when (any-valid-ten-target-p state p)
+                              (position "TEN" (player-hand p) :key #'card-rank :test #'string=))))
+               (cond
+                 ((and seven-idx (> s-raw 0) (> s-total 80)) (list "discard" seven-idx))
+                 (ten-idx (list "discard" ten-idx))
+                 (eight-idx (list "discard" eight-idx))
+                 (expose (make-discard-action state p 3))
+                 (t (list "play" (car play) (cdr play)))))))
+          (expose
+           (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 3)))
+          (t (list "play" (car play) (cdr play))))
+        (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 3)))))
 
 (defun cpu-level-4-turn (state p)
-  ;; L4: The Deceiver. Assumes opponents are L3.
-  ;; Hides threat by staying below L3's radar (threat <= 15, dist > 2) until ready to burst.
-  ;; Free-rides on L3's kamikaze if there are > 2 players.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
-         (opp (get-highest-threat-opp state p))
-         (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14))
+  ;; L4: Deceiver / Stealth Hoarder. Free-rides only when another player acts before imminent winner.
+  (let ((lethal (try-lethal-turn-action state p 4)))
+    (when lethal (return-from cpu-level-4-turn lethal)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                                (player-has-played-to-stack p) 4 state p))
+         (urgent (get-most-urgent-threat-opp state p 2 4))
          (my-dist (stack-distance (player-stack p) (player-joker-val p)))
          (my-hand-size (length (player-hand p)))
-         (num-players (length (game-players state))))
-    
-    (if (and opp (<= opp-dist 2) (not (player-has-played-to-stack p)))
-        ;; Opponent about to win.
-        (if (> num-players 2)
-            ;; Free-riding: let L3 deal with it. Play normally or discard safely.
-            (if play (list "play" (car play) (cdr play)) (make-discard-action state p 4))
-            ;; 1v1: Must kamikaze ourselves.
-            (let ((j-idx (position "JACK" (player-hand p) :key #'card-rank :test #'string=))
-                  (skip-idx (or (position "FOUR" (player-hand p) :key #'card-rank :test #'string=)
-                                (position "NINE" (player-hand p) :key #'card-rank :test #'string=)
-                                (position "SIX" (player-hand p) :key #'card-rank :test #'string=))))
-              (cond
-                (j-idx (list "discard" j-idx))
-                (skip-idx (list "discard" skip-idx))
-                (t (if play (list "play" (car play) (cdr play)) (make-discard-action state p 4))))))
-        
-        ;; Normal L4 logic
-        (if play
-            (let* ((next-dist (if play (1- my-dist) my-dist))
-                   (next-threat (+ (if (= next-dist 0) 14 (- 14 next-dist)) (* 0.5 (1- my-hand-size)))))
-              (if (or (and (not (player-has-played-to-stack p)) 
-                           (< my-hand-size my-dist) ; Can't guarantee a burst win
-                           (or (> next-threat 15) (<= next-dist 2))) ; Playing would make us a target
-                      (should-stop-at-3-p p))
-                  ;; Stealth mode: hold back and discard to avoid L3's wrath
-                  (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 4))
-                  ;; Otherwise safe to play
-                  (list "play" (car play) (cdr play))))
-            ;; No play available
-            (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 4))))))
+         (num-players (length (game-players state)))
+         (expose (would-expose-to-ten-p state p play)))
+    (when (and urgent (not (player-has-played-to-stack p)))
+      (let ((free-ride-p (and (> num-players 2)
+                              (> (forward-turn-distance state p urgent) 1))))
+        (unless free-ride-p
+          (let ((def (choose-urgent-defense-discard state p urgent 4)))
+            (when def (return-from cpu-level-4-turn def))))))
+    (if play
+        (let* ((next-dist (1- my-dist))
+               (next-threat (+ (if (= next-dist 0) 14 (- 14 next-dist)) (* 0.5 (1- my-hand-size)))))
+          (if (or expose
+                  (and (not (player-has-played-to-stack p))
+                       (or (> next-threat 15) (<= next-dist 2))))
+              (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 4))
+              (list "play" (car play) (cdr play))))
+        (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 4)))))
 
 (defun cpu-level-5-turn (state p)
-  ;; L5: The Profiler / Anti-Hoarder. Assumes opponents are L4 (hoarders) or L3 (disruptors).
-  ;; Modifies threat assessment to punish massive hand sizes (Hoarders).
-  ;; If table is entirely passive (all L2/L4 hoarding), L5 might just rush like L1.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
-         (opp (get-highest-hoarder-opp state p))
-         (opp-hoard-val (if opp (opp-hoard-threat opp (player-joker-val opp)) 0))
-         (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
-    
-    (if (and opp (<= opp-dist 2) (not (player-has-played-to-stack p)))
-        ;; Endgame King-Making: Someone is about to win. Kamikaze!
-        (let ((j-idx (position "JACK" (player-hand p) :key #'card-rank :test #'string=))
-              (skip-idx (or (position "FOUR" (player-hand p) :key #'card-rank :test #'string=)
-                            (position "NINE" (player-hand p) :key #'card-rank :test #'string=)
-                            (position "SIX" (player-hand p) :key #'card-rank :test #'string=))))
-          (cond
-            (j-idx (list "discard" j-idx))
-            (skip-idx (list "discard" skip-idx))
-            (t (if play (list "play" (car play) (cdr play)) (make-discard-action state p 5)))))
-        
-        ;; Normal L5 logic
-        (if play
-            (if (or (and (> opp-hoard-val 20) (not (player-has-played-to-stack p)))
-                    (should-stop-at-3-p p)) 
-                (if (and (player-has-played-to-stack p) (should-stop-at-3-p p))
-                    (list "skip")
-                    ;; L4 Hoarder detected! (Threat > 20 means huge hand or very close)
-                    ;; L5 aggressively uses 8s to steal their hoarded cards! Or 10s if stack is vulnerable.
-                    (let ((eight-idx (position "EIGHT" (player-hand p) :key #'card-rank :test #'string=))
-                          (ten-idx (position "TEN" (player-hand p) :key #'card-rank :test #'string=))
-                          (seven-idx (position-if (lambda (c) (and (string= (card-rank c) "SEVEN") (valid-seven-p state c))) (player-hand p))))
-                      (cond
-                        (eight-idx (list "discard" eight-idx)) ; Steal from hand
-                        ((and ten-idx (some (lambda (p2) (and (not (string= (player-id p2) (player-id p))) (top-four-in-order-p (player-stack p2)))) (game-players state)))
-                         (list "discard" ten-idx))     ; Steal from stack
-                        ((and seven-idx (> (best-seven-giveaway-score (player-hand p) opp) 10))
-                         (list "discard" seven-idx))           ; Ruin stack
-                        (t (if (should-stop-at-3-p p)
-                               (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 5))
-                               (list "play" (car play) (cdr play)))))))
-                
-                ;; Counter-meta: if no immediate threat, L5 plays greedy (like L1) to rush the win 
-                ;; while L4s are busy sandbagging.
-                (list "play" (car play) (cdr play)))
-            
-            ;; No play available
-            (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 5))))))
+  ;; L5: Profiler / Anti-Hoarder. Punishes large hidden hands; rushes when table is passive.
+  (let ((lethal (try-lethal-turn-action state p 5)))
+    (when lethal (return-from cpu-level-5-turn lethal)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                                (player-has-played-to-stack p) 5 state p))
+         (urgent (get-most-urgent-threat-opp state p 2 5))
+         (hoarder (get-highest-hoarder-opp state p))
+         (hoard-val (if hoarder (opp-hoard-threat hoarder (player-joker-val hoarder)) 0))
+         (hoarder-hand (if hoarder (length (player-hand hoarder)) 0))
+         (expose (would-expose-to-ten-p state p play)))
+    (when (and urgent (not (player-has-played-to-stack p)))
+      (let ((def (choose-urgent-defense-discard state p urgent 5)))
+        (when def (return-from cpu-level-5-turn def))))
+    (if play
+        (cond
+          ((and (not (player-has-played-to-stack p))
+                (or (> hoard-val 19) (>= hoarder-hand 5)))
+           (let ((eight-idx (when (any-valid-eight-target-p state p)
+                              (position "EIGHT" (player-hand p) :key #'card-rank :test #'string=)))
+                 (ten-idx (when (any-valid-ten-target-p state p)
+                            (position "TEN" (player-hand p) :key #'card-rank :test #'string=)))
+                 (four-idx (find-safe-ability-idx state p "FOUR" 5)))
+             (cond
+               (eight-idx (list "discard" eight-idx))
+               (ten-idx (list "discard" ten-idx))
+               (four-idx (list "discard" four-idx))
+               (expose (make-discard-action state p 5))
+               (t (list "play" (car play) (cdr play))))))
+          (expose
+           (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 5)))
+          (t (list "play" (car play) (cdr play))))
+        (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 5)))))
 
 (defun cpu-level-6-turn (state p)
-  ;; L6: The Profiler / Anti-Hoarder. Assumes opponents are L4 (hoarders) or L3 (disruptors).
-  ;; Modifies threat assessment to punish massive hand sizes (Hoarders).
-  ;; If table is entirely passive (all L2/L4 hoarding), L6 might just rush like L1.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
-         (opp (get-highest-hoarder-opp state p))
-         (opp-hoard-val (if opp (opp-hoard-threat opp (player-joker-val opp)) 0))
-         (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
-    
-    (if (and opp (<= opp-dist 2) (not (player-has-played-to-stack p)))
-        ;; Endgame King-Making: Someone is about to win. Kamikaze!
-        (let ((j-idx (position "JACK" (player-hand p) :key #'card-rank :test #'string=))
-              (skip-idx (or (position "FOUR" (player-hand p) :key #'card-rank :test #'string=)
-                            (position "NINE" (player-hand p) :key #'card-rank :test #'string=)
-                            (position "SIX" (player-hand p) :key #'card-rank :test #'string=))))
-          (cond
-            (j-idx (list "discard" j-idx))
-            (skip-idx (list "discard" skip-idx))
-            (t (if play (list "play" (car play) (cdr play)) (make-discard-action state p 6)))))
-        
-        ;; Normal L6 logic
-        (if play
-            (if (or (and (> opp-hoard-val 20) (not (player-has-played-to-stack p)))
-                    (should-stop-at-3-p p)) 
-                (if (and (player-has-played-to-stack p) (should-stop-at-3-p p))
-                    (list "skip")
-                    ;; L4 Hoarder detected! (Threat > 20 means huge hand or very close)
-                    ;; L6 aggressively uses 8s to steal their hoarded cards! Or 10s if stack is vulnerable.
-                    (let ((eight-idx (position "EIGHT" (player-hand p) :key #'card-rank :test #'string=))
-                          (ten-idx (position "TEN" (player-hand p) :key #'card-rank :test #'string=))
-                          (seven-idx (position-if (lambda (c) (and (string= (card-rank c) "SEVEN") (valid-seven-p state c))) (player-hand p))))
-                      (cond
-                        (eight-idx (list "discard" eight-idx)) ; Steal from hand
-                        ((and ten-idx (some (lambda (p2) (and (not (string= (player-id p2) (player-id p))) (top-four-in-order-p (player-stack p2)))) (game-players state)))
-                         (list "discard" ten-idx))     ; Steal from stack
-                        ((and seven-idx (> (best-seven-giveaway-score (player-hand p) opp) 10))
-                         (list "discard" seven-idx))           ; Ruin stack
-                        (t (if (should-stop-at-3-p p)
-                               (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 6))
-                               (list "play" (car play) (cdr play)))))))
-                
-                ;; Counter-meta: if no immediate threat, L6 plays greedy (like L1) to rush the win 
-                ;; while L4s are busy sandbagging.
-                (list "play" (car play) (cdr play)))
-            
-            ;; No play available
-            (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 6))))))
+  ;; L6: Tactician — Stack Sniper, 4-Chain Tempo Controller & Q Clairvoyant.
+  (let ((lethal (try-lethal-turn-action state p 6)))
+    (when lethal (return-from cpu-level-6-turn lethal)))
+  (let ((tempo (try-free-tempo-action state p 6)))
+    (when tempo (return-from cpu-level-6-turn tempo)))
+  (let* ((urgent (get-most-urgent-threat-opp state p 2 6)))
+    (when (and urgent (not (player-has-played-to-stack p)))
+      (let ((def (choose-urgent-defense-discard state p urgent 6)))
+        (when def (return-from cpu-level-6-turn def))))
+    ;; Combo sniper: grab needed path card or Joker off exposed opponent stacks before playing
+    (unless (player-has-played-to-stack p)
+      (let ((ten-idx (when (any-valid-ten-target-p state p)
+                       (position "TEN" (player-hand p) :key #'card-rank :test #'string=))))
+        (when ten-idx
+          (multiple-value-bind (ten-opp ten-score) (get-best-ten-target-opp state p 6)
+            (when (and ten-opp (>= ten-score 500))
+              (return-from cpu-level-6-turn (list "discard" ten-idx))))))
+      (let ((eight-idx (when (any-valid-eight-target-p state p)
+                         (position "EIGHT" (player-hand p) :key #'card-rank :test #'string=))))
+        (when eight-idx
+          (multiple-value-bind (e-opp e-zone e-score) (select-best-eight-choice state p 6)
+            (when (and e-opp (string= e-zone "STACK") (>= e-score 120))
+              (return-from cpu-level-6-turn (list "discard" eight-idx)))))))
+    (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                                  (player-has-played-to-stack p) 6 state p))
+           (expose (would-expose-to-ten-p state p play)))
+      (cond
+        ((and play (not expose)) (list "play" (car play) (cdr play)))
+        ((player-has-played-to-stack p) (list "skip"))
+        (t (make-discard-action state p 6))))))
 
 (defun cpu-level-7-turn (state p)
-  ;; L7: The Profiler / Anti-Hoarder. Assumes opponents are L4 (hoarders) or L3 (disruptors).
-  ;; Modifies threat assessment to punish massive hand sizes (Hoarders).
-  ;; If table is entirely passive (all L2/L4 hoarding), L7 might just rush like L1.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
-         (opp (get-highest-hoarder-opp state p))
-         (opp-hoard-val (if opp (opp-hoard-threat opp (player-joker-val opp)) 0))
-         (opp-dist (if opp (stack-distance (player-stack opp) (player-joker-val opp)) 14)))
-    
-    (if (and opp (<= opp-dist 2) (not (player-has-played-to-stack p)))
-        ;; Endgame King-Making: Someone is about to win. Kamikaze!
-        (let ((j-idx (position "JACK" (player-hand p) :key #'card-rank :test #'string=))
-              (skip-idx (or (position "FOUR" (player-hand p) :key #'card-rank :test #'string=)
-                            (position "NINE" (player-hand p) :key #'card-rank :test #'string=)
-                            (position "SIX" (player-hand p) :key #'card-rank :test #'string=))))
-          (cond
-            (j-idx (list "discard" j-idx))
-            (skip-idx (list "discard" skip-idx))
-            (t (if play (list "play" (car play) (cdr play)) (make-discard-action state p 7)))))
-        
-        ;; Normal L7 logic
-        (if play
-            (if (or (and (> opp-hoard-val 20) (not (player-has-played-to-stack p)))
-                    (should-stop-at-3-p p)) 
-                (if (and (player-has-played-to-stack p) (should-stop-at-3-p p))
-                    (list "skip")
-                    ;; L4 Hoarder detected! (Threat > 20 means huge hand or very close)
-                    ;; L7 aggressively uses 8s to steal their hoarded cards! Or 10s if stack is vulnerable.
-                    (let ((eight-idx (position "EIGHT" (player-hand p) :key #'card-rank :test #'string=))
-                          (ten-idx (position "TEN" (player-hand p) :key #'card-rank :test #'string=))
-                          (seven-idx (position-if (lambda (c) (and (string= (card-rank c) "SEVEN") (valid-seven-p state c))) (player-hand p))))
-                      (cond
-                        (eight-idx (list "discard" eight-idx)) ; Steal from hand
-                        ((and ten-idx (some (lambda (p2) (and (not (string= (player-id p2) (player-id p))) (top-four-in-order-p (player-stack p2)))) (game-players state)))
-                         (list "discard" ten-idx))     ; Steal from stack
-                        ((and seven-idx (> (best-seven-giveaway-score (player-hand p) opp) 10))
-                         (list "discard" seven-idx))           ; Ruin stack
-                        (t (if (should-stop-at-3-p p)
-                               (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 7))
-                               (list "play" (car play) (cdr play)))))))
-                
-                ;; Counter-meta: if no immediate threat, L7 plays greedy (like L1) to rush the win 
-                ;; while L4s are busy sandbagging.
-                (list "play" (car play) (cdr play)))
-            
-            ;; No play available
-            (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 7))))))
-
+  ;; L7: Counter-Meta — Dynamic Multi-Archetype Profiler & Ultimate Thief.
+  (let ((lethal (try-lethal-turn-action state p 7)))
+    (when lethal (return-from cpu-level-7-turn lethal)))
+  (let ((urgent (get-most-urgent-threat-opp state p 2 7)))
+    (when (and urgent (not (player-has-played-to-stack p)))
+      (let ((u-dist (stack-distance (player-stack urgent) (player-joker-val urgent))))
+        (when (= u-dist 1)
+          (let ((def (choose-urgent-defense-discard state p urgent 7)))
+            (when def (return-from cpu-level-7-turn def))))
+        (let ((tempo (try-free-tempo-action state p 7)))
+          (when tempo (return-from cpu-level-7-turn tempo)))
+        (let ((def (choose-urgent-defense-discard state p urgent 7)))
+          (when def (return-from cpu-level-7-turn def))))))
+  (let ((tempo (try-free-tempo-action state p 7)))
+    (when tempo (return-from cpu-level-7-turn tempo)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                                (player-has-played-to-stack p) 7 state p))
+         (expose (would-expose-to-ten-p state p play)))
+    (unless (player-has-played-to-stack p)
+      (multiple-value-bind (hoarders rushers passives) (profile-table-archetypes state p)
+        (declare (ignore passives))
+        (cond
+          ((> hoarders 0)
+           (let ((eight-idx (when (any-valid-eight-target-p state p)
+                              (position "EIGHT" (player-hand p) :key #'card-rank :test #'string=)))
+                 (q-idx (find-safe-ability-idx state p "QUEEN" 7)))
+             (when eight-idx
+               (return-from cpu-level-7-turn (list "discard" eight-idx)))
+             (when (and q-idx (or (null play) expose))
+               (return-from cpu-level-7-turn (list "discard" q-idx)))))
+          ((> rushers 0)
+           (let ((ten-idx (when (any-valid-ten-target-p state p)
+                            (position "TEN" (player-hand p) :key #'card-rank :test #'string=))))
+             (when ten-idx
+               (return-from cpu-level-7-turn (list "discard" ten-idx))))
+           (let ((seven-idx (position-if (lambda (c)
+                                           (and (string= (card-rank c) "SEVEN")
+                                                (valid-seven-p state c)))
+                                         (player-hand p))))
+             (when seven-idx
+               (multiple-value-bind (s-total s-target s-idx s-raw) (find-best-seven-choice state p 7)
+                 (declare (ignore s-idx))
+                 (when (and s-target (> s-raw 0) (> s-total 130))
+                   (return-from cpu-level-7-turn (list "discard" seven-idx))))))))))
+    (cond
+      ((and play (not expose)) (list "play" (car play) (cdr play)))
+      ((player-has-played-to-stack p) (list "skip"))
+      (t (make-discard-action state p 7)))))
 
 (defun cpu-level-8-turn (state p)
-  ;; L8: Information Tracker / Chameleon.
-  ;; Masks archetype by avoiding hoarding if threatened. Uses perfect timing.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
-         (opp (get-highest-threat-opp state p)))
+  ;; L8: Information Tracker / Chameleon — Card counting, stall ignoring & archetype masking.
+  (let ((lethal (try-lethal-turn-action state p 8)))
+    (when lethal (return-from cpu-level-8-turn lethal)))
+  (let ((urgent (get-most-urgent-threat-opp state p 2 8)))
+    (when (and urgent (not (player-has-played-to-stack p)))
+      (let ((def (choose-urgent-defense-discard state p urgent 8)))
+        (when def (return-from cpu-level-8-turn def)))))
+  (let ((tempo (try-free-tempo-action state p 8)))
+    (when tempo (return-from cpu-level-8-turn tempo)))
+  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                                (player-has-played-to-stack p) 8 state p))
+         (expose (would-expose-to-ten-p state p play :count-cards-p t))
+         (hsize (length (player-hand p)))
+         (my-dist (stack-distance (player-stack p) (player-joker-val p)))
+         (vc (visible-rank-counts state p))
+         (live-eights (live-unseen-rank-count "EIGHT" state p vc))
+         (live-sevens (live-unseen-rank-count "SEVEN" state p vc))
+         (live-tens (live-unseen-rank-count "TEN" state p vc)))
     (if play
-        (if (and opp (> (length (player-hand p)) 4) (> (opp-threat opp (player-joker-val opp)) 15))
-            ;; Chameleon: play valid cards immediately to reduce hand size and mask hoarding
-            (list "play" (car play) (cdr play))
-            ;; Otherwise, play normally but track carefully
-            (list "play" (car play) (cdr play)))
-        (if (player-has-played-to-stack p)
-            (list "skip")
-            (make-discard-action state p 8)))))
+        (cond
+          (expose
+           (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 8)))
+          ;; Chameleon shed: avoid looking like a hoarder when 8s are live
+          ((and (>= hsize 5) (> live-eights 0))
+           (list "play" (car play) (cdr play)))
+          ;; Chameleon mask: stay below threat radar when 7s/10s are live and close without full burst
+          ((and (not (player-has-played-to-stack p))
+                (<= hsize 4)
+                (> (+ live-sevens live-tens) 2)
+                (< my-dist 5))
+           (let* ((next-dist (1- my-dist))
+                  (next-threat (+ (if (= next-dist 0) 14 (- 14 next-dist)) (* 0.5 (1- hsize)))))
+             (if (or (> next-threat 15) (<= next-dist 2))
+                 (multiple-value-bind (d-idx d-val) (find-best-discard (player-hand p) state p 8)
+                   (if (and d-idx (> d-val 10))
+                       (list "discard" d-idx)
+                       (list "play" (car play) (cdr play))))
+                 (list "play" (car play) (cdr play)))))
+          (t (list "play" (car play) (cdr play))))
+        (if (player-has-played-to-stack p) (list "skip") (make-discard-action state p 8)))))
 
 (defun cpu-level-9-turn (state p)
-  ;; L9: Meta-Manipulator.
-  ;; Discards high-value false signals, uses Jokers to pollute hand if playing defensively.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p)))
-         (opp (get-highest-threat-opp state p)))
-    (declare (ignore opp))
-    (if play
-        (list "play" (car play) (cdr play))
-        (if (player-has-played-to-stack p)
-            (list "skip")
-            (make-discard-action state p 9)))))
+  ;; L9: Meta-Manipulator — Deck churner, reshuffle weaponizer, silent ghost OTK & hand-buffer shield.
+  (let ((lethal (try-lethal-turn-action state p 9)))
+    (when lethal (return-from cpu-level-9-turn lethal)))
+  (let ((urgent (get-most-urgent-threat-opp state p 2 9)))
+    (when (and urgent (not (player-has-played-to-stack p)))
+      (let ((def (choose-urgent-defense-discard state p urgent 9)))
+        (when def (return-from cpu-level-9-turn def)))))
+  (let ((tempo (try-free-tempo-action state p 9)))
+    (when tempo (return-from cpu-level-9-turn tempo)))
+  (let* ((info (best-hand-chain-info (player-hand p) (player-stack p) (player-joker-val p)
+                                     :lock-dir (player-has-played-to-stack p)
+                                     :state state
+                                     :me p
+                                     :count-cards-p t))
+         (chain-len (getf info :chain-len))
+         (play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                                (player-has-played-to-stack p) 9 state p))
+         (expose (would-expose-to-ten-p state p play :count-cards-p t))
+         (my-dist (stack-distance (player-stack p) (player-joker-val p)))
+         (deck-size (length (game-deck state))))
+    ;; Branch A: Reshuffle / deck-churn manipulation
+    (when (and (not (player-has-played-to-stack p))
+               (or (<= deck-size 5) (= chain-len 0)))
+      (dolist (r '("THREE" "QUEEN" "FIVE"))
+        (let ((idx (find-safe-ability-idx state p r 9)))
+          (when idx
+            (return-from cpu-level-9-turn (list "discard" idx))))))
+    ;; Branch B: Silent Ghost OTK (hide stack quiet when 1-2 cards away from bursting to Ace)
+    (when (and (not (player-has-played-to-stack p))
+               (<= (length (player-stack p)) 2)
+               (>= chain-len 2)
+               (<= (- my-dist chain-len) 2)
+               (> my-dist 2))
+      (multiple-value-bind (d-idx d-val) (find-best-discard (player-hand p) state p 9)
+        (when (and d-idx (>= d-val 15))
+          (return-from cpu-level-9-turn (list "discard" d-idx)))))
+    ;; Branch C: Hand-buffer protected play
+    (cond
+      ((and play (not expose)) (list "play" (car play) (cdr play)))
+      ((player-has-played-to-stack p) (list "skip"))
+      (t (make-discard-action state p 9)))))
 
 (defun cpu-level-10-turn (state p)
-  ;; L10: Nash Approximator.
-  ;; flawless execution, optimal risk management.
-  (let* ((play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p) (player-has-played-to-stack p))))
-    (if play
-        (list "play" (car play) (cdr play))
-        (if (player-has-played-to-stack p)
-            (list "skip")
-            (make-discard-action state p 10)))))
+  ;; L10: Nash Approximator — EV maximizer, alliance-aware defense & mixed-strategy equilibrium.
+  ;; 1. Guaranteed win (stack burst or Joker discard 2-card win)
+  (let ((lethal (try-lethal-turn-action state p 10)))
+    (when lethal (return-from cpu-level-10-turn lethal)))
+  ;; 2. Dominant free tempo (FOUR or 2P self-skip)
+  (let ((tempo (try-free-tempo-action state p 10)))
+    (when tempo (return-from cpu-level-10-turn tempo)))
+  ;; 3. Alliance-aware urgent defense
+  (let* ((urgent (get-most-urgent-threat-opp state p 2 10))
+         (num-players (length (game-players state))))
+    (when (and urgent (not (player-has-played-to-stack p)))
+      (let* ((fwd (forward-turn-distance state p urgent))
+             (intervening-active
+               (and (> num-players 2)
+                    (>= fwd 2)
+                    (loop for off from 1 below fwd
+                          for ip = (player-at-turn-offset state p off)
+                          thereis (and ip
+                                       (not (string= (player-id ip) (player-id p)))
+                                       (>= (length (player-hand ip)) 3)
+                                       (not (opp-stalled-p state p ip)))))))
+        (if intervening-active
+            ;; Conserve own skip unless holding a high-upside 10 raid or 8 steal
+            (let ((ten-idx (when (top-four-in-order-p (player-stack urgent))
+                             (position "TEN" (player-hand p) :key #'card-rank :test #'string=)))
+                  (eight-idx (when (opponent-has-eight-option-p urgent)
+                               (position "EIGHT" (player-hand p) :key #'card-rank :test #'string=))))
+              (cond
+                (ten-idx (return-from cpu-level-10-turn (list "discard" ten-idx)))
+                (eight-idx (return-from cpu-level-10-turn (list "discard" eight-idx)))))
+            (let ((def (choose-urgent-defense-discard state p urgent 10)))
+              (when def (return-from cpu-level-10-turn def)))))))
+  ;; 4. Action EV evaluation & mixed-strategy tie-breaking
+  (let* ((info (best-hand-chain-info (player-hand p) (player-stack p) (player-joker-val p)
+                                     :lock-dir (player-has-played-to-stack p)
+                                     :state state
+                                     :me p
+                                     :count-cards-p t))
+         (play (find-valid-play (player-hand p) (player-stack p) (player-joker-val p)
+                                (player-has-played-to-stack p) 10 state p))
+         (expose (would-expose-to-ten-p state p play :count-cards-p t))
+         (vc (visible-rank-counts state p))
+         (live-sevens (live-unseen-rank-count "SEVEN" state p vc))
+         (my-dist (stack-distance (player-stack p) (player-joker-val p)))
+         (hsize (length (player-hand p)))
+         (chain-len (getf info :chain-len)))
+    ;; If already played to stack, continue only if safe
+    (when (player-has-played-to-stack p)
+      (return-from cpu-level-10-turn
+        (if (and play
+                 (not expose)
+                 (not (and (= (1- my-dist) 2)
+                           (= chain-len 1)
+                           (> live-sevens 0))))
+            (list "play" (car play) (cdr play))
+            (list "skip"))))
+    ;; Evaluate play EV vs discard EV vs hold EV
+    (let ((candidates nil)
+          (hold-ev 8))
+      (when play
+        (let* ((next-dist (1- my-dist))
+               (play-ev (+ (* chain-len 22)
+                           (if (and (<= next-dist 3) (>= chain-len 2)) 30 0)
+                           (if expose -65 0)
+                           (if (and (<= next-dist 2) (= chain-len 1) (> live-sevens 0)) -35 0)
+                           (if (>= hsize 6) 20 0))))
+          (push (cons (list "play" (car play) (cdr play)) play-ev) candidates)))
+      (multiple-value-bind (d-idx d-val) (find-best-discard (player-hand p) state p 10)
+        (when d-idx
+          (push (cons (list "discard" d-idx) d-val) candidates)))
+      (push (cons (list "skip") hold-ev) candidates)
+      (setf candidates (sort candidates #'> :key #'cdr))
+      (let* ((max-ev (cdr (first candidates)))
+             (near-tied (remove-if-not (lambda (cand)
+                                         (and (<= (- max-ev (cdr cand)) 6)
+                                              (or (string= (caar cand) "skip")
+                                                  (> (cdr cand) hold-ev))))
+                                       candidates)))
+        (if (<= (length near-tied) 1)
+            (car (first candidates))
+            (let* ((min-w (reduce #'min near-tied :key #'cdr))
+                   (weights (mapcar (lambda (cand) (max 1 (+ 1 (- (cdr cand) min-w)))) near-tied))
+                   (total-w (reduce #'+ weights))
+                   (roll (random total-w))
+                   (acc 0))
+              (loop for cand in near-tied
+                    for w in weights do
+                      (incf acc w)
+                      (when (< roll acc)
+                        (return-from cpu-level-10-turn (car cand))))
+              (car (first near-tied))))))))
 
 (defun apply-queen-resolution (state p effect json)
   (let* ((cards (cdr (assoc :cards effect)))
@@ -1937,26 +2913,6 @@
         (setf (game-message state)
               (format nil "~A used Fortune Seer (kept ~A, put back ~A)!"
                       (player-name p) (length keep-indices) (length put-back-indices)))))))
-
-(defun valid-joker-rank-names ()
-  '("THREE" "FOUR" "FIVE" "SIX" "SEVEN" "EIGHT" "NINE" "TEN" "JACK" "QUEEN"))
-
-(defun try-joker-stack-pair (top-card top-jval first-c second-c)
-  "Check if FIRST-C plays validly on TOP-CARD and SECOND-C plays validly on FIRST-C.
-Returns (values t first-joker-as second-joker-as) if valid, or NIL."
-  (let ((first-is-joker (string= (card-rank first-c) "JOKER"))
-        (second-is-joker (string= (card-rank second-c) "JOKER")))
-    (when (and (null top-card) (or first-is-joker (string= (card-rank first-c) "ACE")))
-      (return-from try-joker-stack-pair nil))
-    (let ((first-cands (if first-is-joker (valid-joker-rank-names) (list nil)))
-          (second-cands (if second-is-joker (valid-joker-rank-names) (list nil))))
-      (dolist (fj first-cands)
-        (when (can-play-on top-card first-c top-jval fj)
-          (dolist (sj second-cands)
-            (let ((first-eff (if first-is-joker fj (card-rank first-c))))
-              (when (string= "true" (validate-sequence (card-rank first-c) (card-rank second-c) first-eff sj))
-                (return-from try-joker-stack-pair (values t fj sj)))))))
-      nil)))
 
 (defun resolve-cpu-effect (state p)
   (let ((effect (game-effect-state state)))
@@ -2028,21 +2984,65 @@ Returns (values t first-joker-as second-joker-as) if valid, or NIL."
                (apply-queen-resolution state p effect json))
               ((string= etype "JOKER")
                (let* ((choice (cdr (assoc :choice json)))
-                      (card-idx-1 (cdr (assoc :card-idx-1 json))))
+                      (card-idx-1 (cdr (assoc :card-idx-1 json)))
+                      (card-idx-2 (cdr (assoc :card-idx-2 json)))
+                      (d (player-discard p)))
                  (cond
                    ((string= choice "HAND")
-                    (let* ((d (player-discard p))
-                           (c2 (when (and (integerp card-idx-1) (>= card-idx-1 1) (< card-idx-1 (length d)))
-                                 (nth card-idx-1 d))))
+                    (let ((c2 (when (and (integerp card-idx-1) (>= card-idx-1 1) (< card-idx-1 (length d)))
+                                (nth card-idx-1 d))))
                       (when c2
                         (setf (player-discard p) (remove c2 d :count 1 :test #'eq))
                         (reset-card-joker c2)
                         (push c2 (player-hand p))
-                        (setf (game-message state) (format nil "~A returned a discard to hand." (player-name p)))))))))))
+                        (setf (game-message state) (format nil "~A returned a discard to hand." (player-name p))))))
+                   ((string= choice "STACK")
+                    (when (and (integerp card-idx-1) (integerp card-idx-2)
+                               (>= card-idx-1 1) (>= card-idx-2 1)
+                               (< card-idx-1 (length d)) (< card-idx-2 (length d))
+                               (/= card-idx-1 card-idx-2))
+                      (let* ((c1 (nth card-idx-1 d))
+                             (c2 (nth card-idx-2 d))
+                             (top-card (first (player-stack p)))
+                             (top-jval (player-joker-val p))
+                             (first-c nil) (second-c nil) (first-j nil) (second-j nil))
+                        (multiple-value-bind (ok1 fj1 sj1)
+                            (try-joker-stack-pair top-card top-jval c1 c2)
+                          (if ok1
+                              (setf first-c c1 second-c c2 first-j fj1 second-j sj1)
+                              (multiple-value-bind (ok2 fj2 sj2)
+                                  (try-joker-stack-pair top-card top-jval c2 c1)
+                                (when ok2
+                                  (setf first-c c2 second-c c1 first-j fj2 second-j sj2)))))
+                        (when (and first-c second-c)
+                          (setf (player-discard p)
+                                (remove second-c (remove first-c (player-discard p) :count 1 :test #'eq) :count 1 :test #'eq))
+                          (if (string= (card-rank first-c) "JOKER")
+                              (setf (card-joker-as first-c) first-j)
+                              (reset-card-joker first-c))
+                          (push first-c (player-stack p))
+                          (if (string= (card-rank second-c) "JOKER")
+                              (setf (card-joker-as second-c) second-j)
+                              (reset-card-joker second-c))
+                          (push second-c (player-stack p))
+                          (sync-player-top-joker-val p)
+                          (setf (game-message state)
+                                (format nil "~A recovered ~A and ~A to their stack!"
+                                        (player-name p)
+                                        (if (string= (card-rank first-c) "JOKER")
+                                            (format nil "JOKER (as ~A)" first-j)
+                                            (card-rank first-c))
+                                        (if (string= (card-rank second-c) "JOKER")
+                                            (format nil "JOKER (as ~A)" second-j)
+                                            (card-rank second-c))))
+                          (when (string= (card-rank second-c) "ACE")
+                            (setf (game-over state) t)
+                            (setf (game-message state) (format nil "~A Wins!" (player-name p)))))))))))))
         (error (e)
           (format *error-output* "~&CPU effect resolution error (~A): ~A~%" (player-name p) e)))
       (setf (game-effect-state state) nil)
-      (when (eq p (nth (game-current-player-idx state) (game-players state)))
+      (when (and (not (game-over state))
+                 (eq p (nth (game-current-player-idx state) (game-players state))))
         (advance-turn state))
       (save-history state))))
 
