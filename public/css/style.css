@@ -588,6 +588,10 @@ body {
 .turn-ring-svg {
     width: 100%;
     height: 100%;
+    display: block;
+    transform-origin: center center;
+    animation: spinCW 20s linear infinite;
+    will-change: transform;
 }
 
 /* === CENTER DECK, COUNTER & 7-RULE INDICATOR === */
